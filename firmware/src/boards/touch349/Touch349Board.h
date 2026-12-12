@@ -74,7 +74,7 @@ class Touch349Board : public Board {
   void tick(const DateTime &now) override { Gadget_Tick(now); }
   uint32_t frameIntervalMs() const override { return display_on_ ? Gadget_FrameMs(state.mode) : 0; }
   uint32_t idleMs() const override;
-  String command(const String &name, const String &arg) override { return Gadget_Command(name, arg); }
+  String command(const String &name, const String &arg) override;
   const char *settingsPage() const override { return SETTINGS_PAGE; }
   String settingsText() override { return settings::text(); }
   bool applySettings(const String &body, String &err) override { return settings::apply(body, err); }
@@ -104,6 +104,8 @@ class Touch349Board : public Board {
   void stepBrightness();
   void powerOff();
   void setDuty(int pct);
+  // The raw LEDC duty (0 = full light .. 256 = off), for /cmd bl_duty.
+  void setRawDuty(int duty);
   void fadeBacklight(int from_pct, int to_pct, int ms);
   // Shows a finished picture: adds the brightness overlay while it is up, unfolds it after power-on, stays dark while
   // the screen is off.

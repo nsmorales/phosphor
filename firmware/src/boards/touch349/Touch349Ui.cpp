@@ -317,11 +317,15 @@ void Touch349Board::drawLevelOverlay(const uint16_t *under)
 
   u8g2->clearBuffer();
   u8g2->setFont(u8g2_font_helvB10_te);
-  u8g2->drawUTF8(left, top - 14, "PARLAKLIK");
+  u8g2->drawUTF8(left, top - 14, L("BRIGHTNESS", "PARLAKLIK"));
   page_.paint(scratch_, DIM);
 
   char value[8];
-  snprintf(value, sizeof(value), "%%%d", brightness_pct_);
+  if (settings::tr()) {
+    snprintf(value, sizeof(value), "%%%d", brightness_pct_);  // Turkish puts the percent sign first: %78
+  } else {
+    snprintf(value, sizeof(value), "%d%%", brightness_pct_);
+  }
   u8g2->clearBuffer();
   u8g2->setFont(u8g2_font_helvB24_te);
   u8g2->drawUTF8(left + meter_w + value_gap, top + seg_h - 1, value);  // baseline on the segments' bottom edge

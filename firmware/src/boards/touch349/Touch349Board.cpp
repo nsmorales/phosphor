@@ -329,11 +329,42 @@ void Touch349Board::initBacklight()
   ledc_channel_config(&channel);
 }
 
+// The backlight line is not a PWM dimming input: it goes through an RC filter (10K + 100nF) and 39K into the FB pin
+// of the AP3032 LED driver, so the duty arrives as a DC voltage that turns the LED current down. Above roughly duty
+// 155–175 (it varies board to board) there is no light at all, so the old linear map (100% → duty 0, active low, as
+// in Waveshare's demo) made anything under ~35% dark — night dim, the low-battery dim and the two lowest BOOT steps
+// with it. Map 1–100% onto duty 160–0 with a squared curve so the steps look even; 0% is still fully off. With
+// /cmd bl_duty anyone can find where their board's light cuts out; any brightness change puts the level back.
+static int dutyForPct(int pct)
+{
+  if (pct < 1) {
+    return 256;  // full dark
+  }
+  pct = constrain(pct, 1, 100);
+  return 160 - (160 * pct * pct) / 10000;  // 10% → 159, 25% → 150, 45% → 128, 70% → 82, 100% → 0
+}
+
 void Touch349Board::setDuty(int pct)
 {
-  // The backlight driver is active low (as in Waveshare's demo): full duty (256 of 8 bits) is dark, 0 is full light.
-  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, (100 - constrain(pct, 0, 100)) * 256 / 100);
+  setRawDuty(dutyForPct(pct));
+}
+
+void Touch349Board::setRawDuty(int duty)
+{
+  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, constrain(duty, 0, 256));
   ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+}
+
+// POST /cmd name=bl_duty&arg=0..256: the raw backlight duty, 0 (full light) .. 256 (off). A finder for where a
+// given board's light cuts out; any brightness change puts the normal level back.
+String Touch349Board::command(const String &name, const String &arg)
+{
+  if (name == "bl_duty") {
+    int duty = constrain(arg.toInt(), 0, 256);
+    setRawDuty(duty);
+    return "{\"duty\":" + String(duty) + "}";
+  }
+  return Gadget_Command(name, arg);
 }
 
 // Blocking glide with an ease-out, in 10 ms steps.

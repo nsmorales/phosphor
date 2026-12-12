@@ -17,16 +17,17 @@ static constexpr int NC = 160;                // height-field columns
 static constexpr float COLW = FW / (float)NC; // 4 px per column
 static constexpr float LEVEL = 108.0f;         // surface y with the board upright (about half full)
 
-static float dd[NC], vv[NC];  // displacement from the level surface, velocity (for the renderer)
+static float *dd = nullptr, *vv = nullptr;  // displacement from the level surface, velocity (for the renderer), PSRAM
 static float slope = 0;  // kept 0: the shallow-water model carries the tilt itself
 static uint32_t frame_no = 0;
 static bool inited = false;
+static bool waveAlloc();  // the PSRAM allocations, defined where the last of the arrays is declared
 
 // Per-pixel surface, rebuilt every frame
-static float sy[FW];       // surface y
-static int16_t sI[FW];     // floor(sy)
-static uint8_t sF[FW];     // fraction of sy, 0..255
-static uint8_t thick[FW];  // foam band thickness (px), grows on steep or fast water
+static float *sy = nullptr;       // surface y
+static int16_t *sI = nullptr;     // floor(sy)
+static uint8_t *sF = nullptr;     // fraction of sy, 0..255
+static uint8_t *thick = nullptr;  // foam band thickness (px), grows on steep or fast water
 
 // Ship
 static float ship_x = 320, ship_vx = 0, ship_y = LEVEL, ship_ang = 0;
@@ -41,8 +42,16 @@ struct Bub {
   uint8_t r;
 };
 static constexpr int NF = 64, NB = 14;
-static Foam foam[NF];
-static Bub bubs[NB];
+static Foam *foam = nullptr;  // PSRAM
+static Bub *bubs = nullptr;   // PSRAM
+
+// Smoke puffs from the funnels (the hold action); age 0 = unused
+struct Puff {
+  float x, y, vx, vy;
+  uint8_t age;  // frames, 0 = unused
+};
+static constexpr int NP = 20;
+static Puff *puffs = nullptr;  // NP of them, PSRAM
 
 static float frand() { return (esp_random() & 0xffff) / 65535.0f; }
 static inline int cl255(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
@@ -63,7 +72,7 @@ static float eqAt(float x) { return LEVEL + slope * (x - FW / 2); }
 // to the low side; it hits the wall, climbs, and bounces back, several times, until friction settles it level.
 static constexpr float BOTTOM = FH;           // the liquid reaches the bottom edge
 static constexpr float H0 = BOTTOM - LEVEL;   // depth at rest
-static float hh[NC], uu[NC + 1], flux[NC + 1];
+static float *hh = nullptr, *uu = nullptr, *flux = nullptr;  // PSRAM
 
 static void depress(float centre, float amount, float width)
 {
@@ -123,8 +132,6 @@ static void simStep(float gx, float gy)
 
 static void updateTank()
 {
-  if (hh[0] == 0)
-    for (int i = 0; i < NC; i++) hh[i] = H0;
   float gx = 0, gy = 0.75f, gz = 0.6f;
   if (Motion_Ok()) Motion_Gravity(gx, gy, gz);
   float shake = Motion_Ok() ? Motion_Shake() : 0;
@@ -216,8 +223,6 @@ static int hullTop(int x) { return x > 124 ? 20 : (x < 18 ? 21 : 22); }
 
 static void buildShip()
 {
-  ship = (Texel *)ps_malloc(sizeof(Texel) * SHW * SHH);
-  if (!ship) return;
   memset(ship, 0, sizeof(Texel) * SHW * SHH);
 
   // hull: waterline y=34, keel y=39; rounded counter stern on the left, straight, slightly raked bow on the right
@@ -274,7 +279,7 @@ static void buildShip()
 // Pixel version, palette indices, waterline at row 17, pivot (37,17), same liner at half the size
 static constexpr int PSW = 75, PSH = 21;
 static constexpr float PPIV_X = 37, PPIV_Y = 17;
-static uint8_t pship[PSH][PSW];
+static uint8_t (*pship)[PSW] = nullptr;  // PSH rows, PSRAM (same shape as px::buf, so pship[y][x] keeps working)
 
 static void prect(int x0, int y0, int x1, int y1, uint8_t c)
 {
@@ -285,7 +290,7 @@ static void prect(int x0, int y0, int x1, int y1, uint8_t c)
 
 static void buildPixelShip()
 {
-  memset(pship, px::CLR, sizeof(pship));
+  memset(pship, px::CLR, (size_t)PSW * PSH);
   for (int y = 10; y <= 20; y++) {  // hull
     int xl = y < 15 ? 2 : 3 + (y - 15), xr = 73 - (y - 10) / 4;
     for (int x = xl; x <= xr; x++) {
@@ -312,15 +317,17 @@ static void buildPixelShip()
 // Realistic render tables
 // ---------------------------------------------------------------------------------------------------------------
 
-static uint8_t wR[FH], wG[FH], wB[FH];   // liquid color by depth below the surface
-static uint8_t fadeD[FH];                // light shaft strength by depth
-static uint8_t depthQ[FH];               // depth below the surface in 1/16 shade, 0..127, for the machine renderers
-static uint8_t oR[FH], oG[FH], oB[FH];   // oil color by row
-static uint8_t eAdd[FW];                 // box edge reflections in the oil
-static uint8_t glare[FW + FH / 3 + 8];   // diagonal glass glare, indexed by x + y/3
-static uint8_t glareY[FH];
-static uint8_t noise256[256];
-static uint8_t shaft[FW + FH * 2 / 5 + 8];  // light shafts, rebuilt each frame, indexed by x + 2y/5
+static constexpr int GLARE_N = FW + FH / 3 + 8;      // the diagonal glass glare's length, indexed by x + y/3
+static constexpr int SHAFT_N = FW + FH * 2 / 5 + 8;  // the light shafts' length, indexed by x + 2y/5
+static uint8_t *wR = nullptr, *wG = nullptr, *wB = nullptr;  // liquid color by depth below the surface
+static uint8_t *fadeD = nullptr;         // light shaft strength by depth
+static uint8_t *depthQ = nullptr;        // depth below the surface in 1/16 shade, 0..127, for the machine renderers
+static uint8_t *oR = nullptr, *oG = nullptr, *oB = nullptr;  // oil color by row
+static uint8_t *eAdd = nullptr;          // box edge reflections in the oil
+static uint8_t *glare = nullptr;         // diagonal glass glare, indexed by x + y/3
+static uint8_t *glareY = nullptr;
+static uint8_t *noise256 = nullptr;
+static uint8_t *shaft = nullptr;  // light shafts, rebuilt each frame, indexed by x + 2y/5
 static const uint8_t BAYER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
 
 static void buildTables()
@@ -354,7 +361,7 @@ static void buildTables()
               24 * expf(-(r - 6) * (r - 6) / 3.0f) + 9 * expf(-(r - 14) * (r - 14) / 8.0f) + 6 * expf(-r / 30.0f);
     eAdd[x] = (uint8_t)constrain(e, 0.0f, 60.0f);
   }
-  for (int k = 0; k < (int)sizeof(glare); k++) {
+  for (int k = 0; k < GLARE_N; k++) {
     float g = 9 * expf(-(k - 150) * (k - 150) / 500.0f) + 5 * expf(-(k - 176) * (k - 176) / 36.0f) +
               7 * expf(-(k - 470) * (k - 470) / 700.0f) + 3 * expf(-(k - 500) * (k - 500) / 30.0f);
     glare[k] = (uint8_t)constrain(g, 0.0f, 40.0f);
@@ -369,7 +376,7 @@ static void buildTables()
 static void buildShafts()
 {
   float t = frame_no * 0.05f;
-  for (int k = 0; k < (int)sizeof(shaft); k++) {
+  for (int k = 0; k < SHAFT_N; k++) {
     float p = sinf(k * 0.052f + t * 0.45f) * sinf(k * 0.019f - t * 0.28f);
     float v = (p - 0.15f) / 0.85f;
     shaft[k] = v > 0 ? (uint8_t)(v * 38) : 0;
@@ -790,6 +797,7 @@ static bool drawMachine(const char *corner_text, int m)
 
 static void waveInit()
 {
+  if (!waveAlloc()) return;  // logged there; Wave_Draw draws nothing and this is tried again next frame
   inited = true;
   buildTables();
   buildShip();
@@ -807,8 +815,14 @@ static void waveInit()
     bubs[i].ph = frand() * 6.28f;
     bubs[i].r = 1 + (esp_random() % 3);
   }
-  memset(dd, 0, sizeof(dd));
-  memset(vv, 0, sizeof(vv));
+  memset(dd, 0, sizeof(float) * NC);
+  memset(vv, 0, sizeof(float) * NC);
+  // heap memory is not zeroed the way the old static arrays were: the tank starts at rest, the water still,
+  // and no puff of smoke is under way (age 0 = unused)
+  for (int i = 0; i < NC; i++) hh[i] = H0;
+  memset(uu, 0, sizeof(float) * (NC + 1));
+  memset(flux, 0, sizeof(float) * (NC + 1));
+  memset(puffs, 0, sizeof(Puff) * NP);
   buildSurface();
 }
 
@@ -868,17 +882,47 @@ static void updateParticles()
 // over whatever renderer the theme uses, in the scene palette so every theme recolors it.
 // ---------------------------------------------------------------------------------------------------------------
 
-struct Puff {
-  float x, y, vx, vy;
-  uint8_t age;  // frames, 0 = unused
-};
-static Puff puffs[20];
 static uint8_t ship_look = 0;  // what Wave_Draw drew this frame: 0 real, 1 pixel liner, 2 C64, 3 Amiga, 4 2600
 static int horn_t = -1;         // frames since the horn sounded
 static int whale_t = -1;        // frames since the whale surfaced
 static uint32_t whale_next = 0; // frame_no of the next visit
 static float whale_x = 160;
 static int whale_dir = 1;
+
+// The simulation, surface, render tables, particles and both liners live in PSRAM, allocated on the first draw
+// (waveInit below): about 15.5 KB that used to sit in internal RAM even when the page was never shown. If any
+// allocation fails, what did land is freed, the page is logged as out of memory and Wave_Draw draws nothing.
+static bool waveAlloc()
+{
+  struct Slot { void **p; size_t bytes; };
+  const Slot slots[] = {
+    { (void **)&dd, sizeof(float) * NC },      { (void **)&vv, sizeof(float) * NC },
+    { (void **)&hh, sizeof(float) * NC },      { (void **)&uu, sizeof(float) * (NC + 1) },
+    { (void **)&flux, sizeof(float) * (NC + 1) },
+    { (void **)&sy, sizeof(float) * FW },      { (void **)&sI, sizeof(int16_t) * FW },
+    { (void **)&sF, FW },                      { (void **)&thick, FW },
+    { (void **)&foam, sizeof(Foam) * NF },     { (void **)&bubs, sizeof(Bub) * NB },
+    { (void **)&ship, sizeof(Texel) * SHW * SHH },
+    { (void **)&pship, (size_t)PSW * PSH },
+    { (void **)&wR, FH }, { (void **)&wG, FH }, { (void **)&wB, FH },
+    { (void **)&fadeD, FH }, { (void **)&depthQ, FH },
+    { (void **)&oR, FH }, { (void **)&oG, FH }, { (void **)&oB, FH },
+    { (void **)&eAdd, FW }, { (void **)&glareY, FH },
+    { (void **)&glare, GLARE_N }, { (void **)&noise256, 256 }, { (void **)&shaft, SHAFT_N },
+    { (void **)&puffs, sizeof(Puff) * NP },
+  };
+  for (auto &s : slots) *s.p = ps_malloc(s.bytes);
+  for (auto &s : slots) {
+    if (*s.p) continue;
+    for (auto &t : slots) {  // free(nullptr) is fine, so this catches the ones that did land
+      free(*t.p);
+      *t.p = nullptr;
+    }
+    Serial.println("wave: out of memory");
+    return false;
+  }
+  return true;
+}
 
 void Wave_Hold()
 {
@@ -903,15 +947,16 @@ static void extrasStep()
     for (int f = 0; f < 4; f++)
       if (horn_t % 8 == f * 2) {  // a puff from each funnel in turn, raked and tilted with the ship
         float c = cosf(ship_ang), s = sinf(ship_ang), dx = FUNNEL[ship_look][f][0], dy = FUNNEL[ship_look][f][1] - 3;
-        for (auto &p : puffs)
-          if (!p.age) {
-            p = { ship_x + dx * c - dy * s, ship_y + dx * s + dy * c, -(0.35f + frand() * 0.2f), -(0.75f + frand() * 0.25f), 1 };
+        for (int k = 0; k < NP; k++)
+          if (!puffs[k].age) {
+            puffs[k] = { ship_x + dx * c - dy * s, ship_y + dx * s + dy * c, -(0.35f + frand() * 0.2f), -(0.75f + frand() * 0.25f), 1 };
             break;
           }
       }
     if (++horn_t > 26) horn_t = -1;
   }
-  for (auto &p : puffs) {
+  for (int k = 0; k < NP; k++) {
+    Puff &p = puffs[k];
     if (!p.age) continue;
     p.x += p.vx;
     p.y += p.vy;
@@ -942,7 +987,8 @@ static void extrasDraw()
     case 4: gw = 4, gh = 2, c1 = A_WHITE, c2 = pack565(0xb4, 0xb4, 0xb4), c3 = pack565(0x84, 0x84, 0x84); break;
     default: c1 = ink(N6), c2 = ink(N5), c3 = ink(N4);
   }
-  for (auto &p : puffs) {
+  for (int k = 0; k < NP; k++) {
+    Puff &p = puffs[k];
     if (!p.age) continue;
     int r = 4 + p.age / 9;  // 4 up to 12
     uint16_t c = p.age < 22 ? c1 : (p.age < 44 ? c2 : c3);
@@ -991,6 +1037,7 @@ static void extrasDraw()
 void Wave_Draw(const char *corner_text)
 {
   if (!inited) waveInit();
+  if (!inited) return;  // the PSRAM allocations failed: nothing to draw with
   frame_no++;
   updateTank();
   buildSurface();

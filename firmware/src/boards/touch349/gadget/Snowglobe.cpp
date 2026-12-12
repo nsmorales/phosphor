@@ -21,7 +21,7 @@ struct Flake {
   float x, y, vx, vy;
   uint8_t state;  // 0 = not yet falling, 1 = falling, 2 = settled
 };
-static Flake flakes[FLAKES];
+static Flake *flakes = nullptr;  // FLAKES of them, PSRAM, allocated with the picture in build()
 static int spawned = 0;
 
 static float frand() { return (esp_random() & 0xffff) / 65535.0f; }
@@ -99,6 +99,14 @@ static void build()
 {
   scene = (uint8_t *)ps_malloc(W * H);
   solid = (uint8_t *)ps_malloc(W * H);
+  flakes = (Flake *)ps_malloc(FLAKES * sizeof(Flake));
+  if (!scene || !solid || !flakes) {  // out of PSRAM: draw nothing rather than write through a null pointer
+    free(scene), free(solid), free(flakes);  // free(nullptr) is fine, so this catches the ones that did land
+    scene = solid = nullptr, flakes = nullptr, spawned = 0;
+    t_scene = t_solid = nullptr;
+    Serial.println("snow: out of memory");
+    return;
+  }
   memset(solid, 0, W * H);
   t_scene = scene;
   t_solid = solid;
@@ -154,7 +162,9 @@ void Snowglobe_Stir(float strength)
     globeStir(strength);
     return;
   }
-  for (auto &f : flakes) {
+  if (!flakes) return;  // never built, or out of memory
+  for (int i = 0; i < FLAKES; i++) {
+    Flake &f = flakes[i];
     if (f.state != 2 || frand() > strength) continue;
     f.state = 1;
     float a = frand() * 2 * PI, v = (6 + frand() * 22) * strength;
@@ -451,7 +461,7 @@ static constexpr int TABLE = 80;
 static constexpr int GFLAKES = 170;
 
 static uint8_t *gscene = nullptr, *gsolid = nullptr;
-static Flake gfl[GFLAKES];
+static Flake *gfl = nullptr;  // GFLAKES of them, PSRAM, allocated with the globe in buildGlobe()
 static float spin = 0;  // the swirl of the water, + or - for its direction
 static bool globe_ready = false, shake_pending = false;
 static int mini_base = 0;  // the diorama cabin's ground line
@@ -562,6 +572,15 @@ static void buildGlobe()
 {
   gscene = (uint8_t *)ps_malloc(W * H);
   gsolid = (uint8_t *)ps_malloc(W * H);
+  gfl = (Flake *)ps_malloc(GFLAKES * sizeof(Flake));
+  if (!gscene || !gsolid || !gfl) {  // out of PSRAM: draw nothing rather than write through a null pointer
+    free(gscene), free(gsolid), free(gfl);
+    gscene = gsolid = nullptr, gfl = nullptr;
+    t_scene = t_solid = nullptr;
+    globe_ready = false;
+    Serial.println("snow: out of memory");
+    return;
+  }
   t_scene = gscene;
   t_solid = gsolid;
   memset(gscene, NIGHT, W * H);
@@ -631,7 +650,8 @@ static void globeStir(float s)
   if (!globe_ready) return;
   float dir = fabsf(spin) < 0.2f ? ((esp_random() & 1) ? 1.0f : -1.0f) : (spin > 0 ? 1.0f : -1.0f);
   spin = dir * min(2.0f, max(fabsf(spin), 0.6f + s));
-  for (auto &f : gfl) {
+  for (int i = 0; i < GFLAKES; i++) {
+    Flake &f = gfl[i];
     if (f.state == 2) {
       if (frand() > s) continue;
       gsolid[(int)f.y * W + (int)f.x] = 0;
@@ -645,7 +665,8 @@ static void globeStir(float s)
 
 static void globeInit()
 {
-  for (auto &f : gfl) {
+  for (int i = 0; i < GFLAKES; i++) {
+    Flake &f = gfl[i];
     int x, y;
     do {
       x = GCX - GR + esp_random() % (2 * GR);
@@ -675,7 +696,8 @@ static void globeUpdate()
   }
   spin *= 0.985f;
   float swirl = fabsf(spin);
-  for (auto &f : gfl) {
+  for (int i = 0; i < GFLAKES; i++) {
+    Flake &f = gfl[i];
     int x = (int)f.x, y = (int)f.y;
     if (f.state == 2) {
       if (!gblocked(x + sx, y + sy)) {  // what held it is gone (the globe turned)
@@ -747,6 +769,7 @@ static void holidayGlobe()
 static void drawGlobe(const char *corner_text)
 {
   if (!gscene) buildGlobe();
+  if (!gscene) return;  // out of memory: draw nothing
   if (!globe_ready) globeInit();
   if (shake_pending) {
     shake_pending = false;
@@ -759,7 +782,7 @@ static void drawGlobe(const char *corner_text)
   bool holidays = SettingsUi_Holidays();
   drawRoom(holidays);
   if (holidays) holidayGlobe();
-  for (const auto &f : gfl) set((int)f.x, (int)f.y, N6);
+  for (int i = 0; i < GFLAKES; i++) set((int)gfl[i].x, (int)gfl[i].y, N6);
   glassShine();
   present();
   if (corner_text && *corner_text) {
@@ -799,6 +822,7 @@ void Snowglobe_Draw(const char *corner_text)
   snow_retro = false;
   deer_ground = -1;
   if (!scene) build();
+  if (!scene) return;  // out of memory: draw nothing
   t_scene = scene;
   t_solid = solid;
   frame_no++;

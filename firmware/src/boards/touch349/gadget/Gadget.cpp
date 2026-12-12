@@ -10,6 +10,7 @@
 #include "../../../core/net.h"
 #include "../../../core/state.h"
 #include "../../../core/UpdateCheck.h"
+#include "Dune.h"
 #include "Fireplace.h"
 #include "Fishtank.h"
 #include "Forecast.h"
@@ -56,6 +57,7 @@ static const PageInfo PAGES[] = {
   { Mode::Sea, "sea", "LIGHTHOUSE", "FENER", true },
   { Mode::Wave, "wave", "SHIP", "GEMİ", true },
   { Mode::Lava, "lava", "LAVA LAMP", "LAV LAMBASI", true },
+  { Mode::Dune, "dune", "DUNE", "ÇÖL", true },
   { Mode::Tools, "tools", "TOOLS", "ARAÇLAR", true },
   { Mode::Play, "play", "PLAY", "OYUN", true },
   { Mode::Settings, "settings", "SETTINGS", "AYARLAR", false },
@@ -136,6 +138,7 @@ static const Hint HINTS[] = {
   { Mode::Sea, "LIGHTHOUSE: TAP, BIG WAVE", "FENER: DOKUN, BÜYÜK DALGA" },
   { Mode::Wave, "SHIP: TAP THE WATER", "GEMİ: SUYA DOKUN" },
   { Mode::Lava, "LAVA LAMP: TAP, NEW COLORS", "LAV LAMBASI: DOKUN, YENİ RENK" },
+  { Mode::Dune, "DUNE: TAP TO STIR THE SAND", "ÇÖL: DOKUN, KUM KIPIRDASIN" },
   { Mode::Tools, "TOOLS: TAP A TILE TO OPEN IT", "ARAÇLAR: DOKUN, AÇILSIN" },
   { Mode::Play, "PLAY: TAP A TILE TO OPEN IT", "OYUN: DOKUN, AÇILSIN" },
   { Mode::Settings, "SWIPE UP/DOWN: PICK AN ITEM", "YUKARI/AŞAĞI KAYDIR: SEÇ" },
@@ -971,7 +974,7 @@ void Gadget_Begin(uint16_t *canvas, I2cMasterBus *bus, void (*amp)(bool))
 static bool ambient(Mode m)
 {
   return m == Mode::Clock || m == Mode::Weather || m == Mode::Aquarium || m == Mode::Snow || m == Mode::Fire ||
-         m == Mode::Sea || m == Mode::Wave || m == Mode::Lava;
+         m == Mode::Sea || m == Mode::Wave || m == Mode::Lava || m == Mode::Dune;
 }
 
 static uint32_t last_touch_ms = 0, last_cycle_ms = 0;
@@ -1112,7 +1115,7 @@ void Gadget_Tick(const DateTime &now)
 bool Gadget_Draws(Mode m)
 {
   return m == Mode::Clock || m == Mode::Radio || m == Mode::Weather || m == Mode::Aquarium || m == Mode::Snow || m == Mode::Timer ||
-         m == Mode::Fire || m == Mode::Sea || m == Mode::Study || m == Mode::Wave || m == Mode::Lava ||
+         m == Mode::Fire || m == Mode::Sea || m == Mode::Study || m == Mode::Wave || m == Mode::Lava || m == Mode::Dune ||
          m == Mode::Hourglass || m == Mode::Settings || m == Mode::Tools || m == Mode::Play || m == Mode::App;
 }
 
@@ -1141,6 +1144,7 @@ void Gadget_Render(const DateTime &now)
     case Mode::Study: Study_Draw(hhmm(now).c_str()); break;
     case Mode::Wave: Wave_Draw(hhmm(now).c_str()); break;
     case Mode::Lava: Lava_Draw(""); break;
+    case Mode::Dune: Dune_Draw(hhmm(now).c_str()); break;
     case Mode::Hourglass: Hourglass_Draw(""); break;
     case Mode::Settings: SettingsUi_Draw(); break;
     case Mode::Tools:
@@ -1185,6 +1189,7 @@ static uint32_t frameMsBase(Mode m)
     case Mode::Study:
     case Mode::Wave:
     case Mode::Lava:
+    case Mode::Dune:
     case Mode::Hourglass: return 50;
     case Mode::Timer: return phase == Phase::Running || phase == Phase::Done ? 60 : 400;
     case Mode::Settings: return SettingsUi_Busy() ? 150 : 1000;
@@ -1346,6 +1351,8 @@ void Gadget_Gesture(Gesture g, int x, int y)
         Seaside_Hold();
       } else if (state.mode == Mode::Wave) {
         Wave_Hold();
+      } else if (state.mode == Mode::Dune) {
+        Dune_Hold();
       } else if (state.mode == Mode::Radio) {
         RadioFace_Hold(x, y);
       } else if (state.mode == Mode::Settings) {
@@ -1366,6 +1373,7 @@ void Gadget_Gesture(Gesture g, int x, int y)
         case Mode::Study: Study_Tap(); break;
         case Mode::Wave: Wave_Tap(x); break;
         case Mode::Lava: Lava_Tap(); break;
+        case Mode::Dune: Dune_Tap(x, y); break;
         case Mode::Hourglass: Hourglass_Tap(); break;
         case Mode::Timer: tapTimer(x, y); break;
         case Mode::Settings: SettingsUi_Tap(x, y); break;

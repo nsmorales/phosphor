@@ -30,6 +30,9 @@
 #define V1_LCD_RST_PIN 21
 #define V1_LCD_BL_PIN 8
 #define V2_LCD_BL_PIN 42
+// On V2 the pad above (V1's backlight) carries the expander INT# instead, and the touch controller's INT line is an
+// expander input: every touch pulse reaches GPIO8 as a falling edge of the expander INT#.
+#define V2_TOUCH_INT_PIN 8
 
 #define I2C_SCL_PIN 48
 #define I2C_SDA_PIN 47
@@ -43,6 +46,7 @@
 #define PWR_PIN 16  // the PWR key, low while pressed (Waveshare demo 07_BATT_PWR_Test)
 
 // TCA9554 registers and the pin that holds the battery power switch closed.
+#define TCA_REG_INPUT 0x00
 #define TCA_REG_OUTPUT 0x01
 #define TCA_REG_CONFIG 0x03
 #define TCA_EXIO_V2_BL_EN 1
@@ -63,6 +67,7 @@
 #define LONG_PRESS_MS 700
 #define TOUCH_POLL_MS 30
 #define DARK_TOUCH_POLL_MS 100  // screen off: the glass is only watched for the wake tap, a slower poll is fine
+#define TOUCH_MIN_READ_MS 10    // V2: never read more often than this, the controller reports at ~70 Hz
 
 #define BUTTON_DEBOUNCE_MS 30
 #define POWER_OFF_HOLD_MS 3000
@@ -111,6 +116,13 @@ void Touch349Board::begin()
   static Touch349Board *self = this;
   Gadget_Begin(canvas_, &i2c_, [](bool on) { self->setAmp(on); });
   // BOOT and PWR presses wake the sleeping loop at once; checkButtons() still reads and debounces the pins itself.
+  // On V2 the touch INT pulses reach GPIO8 through the expander INT# (V1 polls; there the pad is the backlight, and
+  // without an expander there is no line at all).
+  if (v2_ && expander_) {
+    pinMode(V2_TOUCH_INT_PIN, INPUT_PULLUP);  // the expander INT# is open drain
+    attachInterruptArg(digitalPinToInterrupt(V2_TOUCH_INT_PIN), touchIntIsr, this, FALLING);
+    Serial.println("touch349: touch INT on GPIO8 (expander)");
+  }
   attachInterruptArg(digitalPinToInterrupt(BOOT_PIN), buttonWakeIsr, this, FALLING);
   attachInterruptArg(digitalPinToInterrupt(PWR_PIN), buttonWakeIsr, this, FALLING);
 }
@@ -174,6 +186,31 @@ void Touch349Board::setExpanderBit(int bit, bool on)
   }
   i2c_.i2c_write_buff(expander_, TCA_REG_OUTPUT, &value, 1);
   if (expander_mx_) xSemaphoreGive(expander_mx_);
+}
+
+// Reads the expander's input port; that read also clears a latched INT# (the TCA9554 asserts INT# while any input
+// differs from the last-read port value, so further touch pulses stay invisible until it is cleared).
+uint8_t Touch349Board::readExpanderInputs()
+{
+  uint8_t value = 0xff;
+  if (!expander_) {
+    return value;
+  }
+  if (expander_mx_) xSemaphoreTake(expander_mx_, portMAX_DELAY);
+  i2c_.i2c_read_buff(expander_, TCA_REG_INPUT, &value, 1);
+  if (expander_mx_) xSemaphoreGive(expander_mx_);
+  return value;
+}
+
+// The touch controller pulses its INT line ~70 times a second while a finger is down, and not at all otherwise. On
+// V2 every pulse arrives as a falling edge of the expander INT# on GPIO8: count it and wake the loop, keyDown()
+// reads the controller only after a new edge (plus its safety nets).
+void IRAM_ATTR Touch349Board::touchIntIsr(void *arg)
+{
+  ((Touch349Board *)arg)->touch_edges_++;
+  BaseType_t woken = pdFALSE;
+  Board_LoopWakeFromISR(&woken);
+  portYIELD_FROM_ISR(woken);
 }
 
 void Touch349Board::initTouch()
@@ -748,6 +785,9 @@ uint32_t Touch349Board::idleMs() const
   if (touching_) {
     wait = min(wait, (uint32_t)TOUCH_POLL_MS);
   }
+  if (v2_ && expander_ && digitalRead(V2_TOUCH_INT_PIN) == LOW) {
+    wait = min(wait, (uint32_t)TOUCH_POLL_MS);  // INT line low: a read (and expander latch clear) is due soon
+  }
   if (level_until_ms_) {
     int32_t until = (int32_t)(level_until_ms_ - millis());
     wait = min(wait, until > 0 ? (uint32_t)until : 1u);
@@ -763,8 +803,30 @@ bool Touch349Board::keyDown()
     level_until_ms_ = 0;
     state.dirty = true;  // overlay gone: redraw what is under it
   }
-  if (now_ms - last_poll_ms_ >= (display_on_ ? TOUCH_POLL_MS : DARK_TOUCH_POLL_MS)) {
+  // V2: the controller is read only after a new touch INT edge, or, to be safe, while a finger is down (to see the
+  // release) or while the INT line is held low — a latch another expander input left behind would hide further
+  // edges, and reading the expander input port clears it. V1 has no INT line and polls as before. Screen on or dark:
+  // the pulses come either way (a touch on dark glass wakes the screen).
+  bool poll_now = false;
+  uint32_t since = now_ms - last_poll_ms_;
+  if (v2_ && expander_) {
+    if (since >= TOUCH_MIN_READ_MS) {
+      uint32_t edges = touch_edges_;
+      if (edges != last_touch_edges_) {
+        last_touch_edges_ = edges;
+        poll_now = true;
+      } else if (since >= TOUCH_POLL_MS && (touching_ || digitalRead(V2_TOUCH_INT_PIN) == LOW)) {
+        poll_now = true;
+      }
+    }
+  } else if (since >= (display_on_ ? TOUCH_POLL_MS : DARK_TOUCH_POLL_MS)) {
+    poll_now = true;
+  }
+  if (poll_now) {
     last_poll_ms_ = now_ms;
+    if (v2_ && expander_ && digitalRead(V2_TOUCH_INT_PIN) == LOW) {
+      readExpanderInputs();  // clear the latch: while it holds, no further touch edges arrive
+    }
     int x = 0, y = 0;
     bool down = readTouch(x, y);
     if (!display_on_) {

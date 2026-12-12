@@ -72,6 +72,27 @@ screen on itself), tap/PWR wake in ~40–140 ms, HTTP API and OTA (served at 80 
 connected. Expected dark draw ~35–40 mA. Verify by repeating the 100→20% battery test with the screen dark, or a USB
 power meter between battery and board.
 
+### Tier 1.5 — event-driven loop and touch INT (implemented Dec 2026, measured on a V2)
+
+Two changes ported from an upstream fork; numbers below measured on this device (USB power, RSSI -40):
+
+- `firmware/firmware.ino`: the loop no longer wakes on a fixed timer (5 ms lit, 40 ms dark). It waits on a task
+  notification — BOOT/PWR button ISRs, and the touch INT on V2 — or for the nearest of its own deadlines (page
+  timeout, sensor read, animation frame), at most `board().idleMs()`: 50 ms on the 3.49, because
+  `server.handleClient()` runs in this loop. `now()` caches the RTC and re-reads only once the shown second is over.
+  Clock page: 20 loop passes/s (was ~200) and 1 RTC read/s (was ~200). `/status` median 52 ms (was 41; worst case
+  ~100 ms, the wait cap). RSSI unchanged (-40 → -39).
+- `firmware/src/boards/touch349/Touch349Board.cpp`: on V2 the touch controller's INT pulses (~70/s while a finger is
+  down, silent otherwise) arrive as edges of the expander INT# on GPIO8 (the V1 backlight pad). An ISR counts edges
+  and wakes the loop; the controller is read only after an edge, while a finger is down (to see the release), or
+  while the line sits low — then the expander input port (`TCA_REG_INPUT 0x00`) is read too, clearing a latch
+  another input left that would hide further edges. V1 polls as before. Measured: 0 touch reads in 10 s idle (the
+  30 ms poll made ~330); a round of taps, swipes and a hold: 152 INT pulses → 106 reads, no edges or reads left over
+  once idle again; a tap wakes the dark screen.
+
+Draw effect: a few mA in screen-on idle (the CPU mostly idled in `delay()` before); the real gain is the wakeup
+count and an event-driven loop that idle auto-standby and Tier 2 can build on.
+
 ### Radio streaming quality (measured Dec 2026)
 
 "Synth station" stutters were **not** decode: every affected station is plain MP3 44.1 kHz, decode load 6–13% of a

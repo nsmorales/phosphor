@@ -3,6 +3,8 @@
 //
 // The bar handles its own touch and back buttons (Touch349Board): swipe left/right = page, swipe up/down = volume,
 // PWR = screen off/on (hold 3 s: power off on battery), BOOT = brightness (hold 5 s: forget Wi-Fi), RESET = restart.
+// With the screen off the loop skips drawing and idles at 80 MHz (160 while the radio plays); Wi-Fi, HTTP, the radio
+// and alarms keep running. Settings > DEEP SLEEP: after dark + idle minutes the chip deep sleeps; PWR wakes it (a reboot).
 
 #include "src/core/state.h"
 #include "src/core/Board.h"
@@ -10,10 +12,12 @@
 #include "src/core/Audio.h"
 #include "src/core/Watchdog.h"
 #include <Preferences.h>
+#include <Update.h>
 #ifndef BOARD_TOUCH349
 #error "Phosphor only supports the Waveshare ESP32-S3-Touch-LCD-3.49: build with -DBOARD_TOUCH349 (see build.sh)"
 #endif
 #include "src/boards/touch349/Touch349Board.h"
+#include "src/boards/touch349/gadget/Radio.h"
 
 Board &board()
 {
@@ -25,6 +29,14 @@ Board &board()
 #define LONG_PRESS_MS 5000
 #define VOLUME_HOLD_MS 1000
 #define DOUBLE_TAP_MS 400
+#define LOOP_DELAY_MS 5
+#define DARK_LOOP_DELAY_MS 40  // standby pace; a touch or button still wakes the screen in well under 150 ms
+#ifndef STANDBY_MHZ
+#define STANDBY_MHZ 80  // dark idle clock, radio off; the S3 only accepts 80/160/240
+#endif
+#ifndef RADIO_DARK_MHZ
+#define RADIO_DARK_MHZ 160  // experiment: dark + radio clock; if the stream stutters, build with -DRADIO_DARK_MHZ=240
+#endif
 
 // Seconds between compile and the sketch running on the board (USB upload).
 #define UPLOAD_DELAY_S 25
@@ -189,10 +201,25 @@ static void audioInitTask(void *)
   vTaskDelete(nullptr);
 }
 
+// Standby power: the clock follows the state. Screen on: 240. Dark with the radio on: RADIO_DARK_MHZ — the decoder in
+// the radio task on core 0 still has to keep real time, so watch "radio_cpu" in /status and listen; if the stream
+// stutters, build with -DRADIO_DARK_MHZ=240. Dark without the radio: STANDBY_MHZ. The core Audio_ queue never runs on
+// this board (the board does not implement audioStart), so Audio_Playing is no help here. Wi-Fi, HTTP and alarms stay up.
+static uint32_t cpu_mhz = 0;  // 0 = unknown: the first call always programs the clock, whatever the wake/reset left it at
+static void slowCpu(uint32_t mhz)
+{
+  if (mhz == cpu_mhz) {
+    return;
+  }
+  cpu_mhz = mhz;
+  setCpuFrequencyMhz((int)mhz);
+}
+
 void setup()
 {
   Serial.begin(115200);
   delay(300);
+  state.boot_mhz = getCpuFrequencyMhz();  // before anything can change the clock; shown in /status
 
   board().begin();
   Preferences prefs;
@@ -206,7 +233,7 @@ void setup()
   Net_Begin(false);
   // Audio starts in its own task: if a codec ever hangs, the screen, HTTP API and OTA keep working.
   xTaskCreatePinnedToCore(audioInitTask, "audio_init", 6144, nullptr, 3, nullptr, 0);
-  Serial.printf("firmware %s on %s, name %s, last reset: %s\n", FW_VERSION, board().model(), state.name.c_str(), Watchdog_ResetReason());
+  Serial.printf("firmware %s on %s, name %s, clock %d MHz, last reset: %s\n", FW_VERSION, board().model(), state.name.c_str(), getCpuFrequencyMhz(), Watchdog_ResetReason());
   Watchdog_Begin();  // after Wi-Fi setup, which may wait for someone at the portal
 }
 
@@ -227,16 +254,46 @@ void loop()
     last_sensor_ms = millis();
   }
 
+  // Standby (PWR tap): no frames are drawn and the loop paces slower. The radio, Wi-Fi, HTTP, alarm and timers keep
+  // running: tick() fires the alarm (which turns the screen on itself), a tap on the glass or PWR wakes at once.
+  bool dark = board().displayOn() == 0;
+  slowCpu(!dark ? 240 : (Radio_On() ? RADIO_DARK_MHZ : STANDBY_MHZ));
+  // The radio needs the whole pipe: modem sleep caps TCP bursts and starves a 320 kbps stream (buffer at 0%,
+  // "slow stream" stutters). It goes back on the moment the radio stops, for the battery.
+  Net_WifiPowerSave(Radio_On());
+
+  // Deep sleep (Settings > DEEP SLEEP, "sleep=" minutes): dark, nothing set to disturb anyone (an armed alarm, a
+  // ringing countdown, a pomodoro, the radio, an open app), no OTA in flight and PWR up. board().deepSleep() parks
+  // the panel and backlight, arms the wake source and sleeps — it does not return; pressing PWR later boots the
+  // chip fresh (the PCF85063 RTC keeps the clock, settings survive in NVS).
+  static uint32_t sleep_at_ms = 0;
+  int sleep_min = settings::sleepMin();
+  bool can_sleep = dark && !Radio_On() && !Gadget_Busy() && state.mode != Mode::App && !Update.isRunning() && !board().pwrDown();
+  if (can_sleep && sleep_min > 0) {
+    if (!sleep_at_ms) {
+      sleep_at_ms = millis() + (uint32_t)sleep_min * 60000UL;
+    } else if ((int32_t)(millis() - sleep_at_ms) >= 0) {
+      Serial.println("deep sleep: nothing running, PWR wakes");
+      Serial.flush();
+      delay(20);
+      board().deepSleep();
+    }
+  } else {
+    sleep_at_ms = 0;
+  }
+
   DateTime now = board().now();
   board().tick(now);
-  bool ticking = state.mode == Mode::Clock || state.mode == Mode::Info;
-  uint32_t frame_ms = board().frameIntervalMs();
-  bool animating = frame_ms && millis() - last_frame_ms >= frame_ms;
-  if (state.dirty || animating || (ticking && now.second != last_second)) {
-    last_second = now.second;
-    last_frame_ms = millis();
-    state.dirty = false;
-    board().render(now);
+  if (!dark) {
+    bool ticking = state.mode == Mode::Clock || state.mode == Mode::Info;
+    uint32_t frame_ms = board().frameIntervalMs();
+    bool animating = frame_ms && millis() - last_frame_ms >= frame_ms;
+    if (state.dirty || animating || (ticking && now.second != last_second)) {
+      last_second = now.second;
+      last_frame_ms = millis();
+      state.dirty = false;
+      board().render(now);
+    }
   }
-  delay(5);
+  delay(dark ? DARK_LOOP_DELAY_MS : LOOP_DELAY_MS);
 }

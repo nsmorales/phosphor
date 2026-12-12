@@ -28,6 +28,19 @@ static volatile int want_station = 3;
 static volatile int station = 3;
 static char want_url[256] = "", url_cur[256] = "";  // set by the UI thread, copied by the radio task
 static volatile RadioState rstate = RadioState::Off;
+
+// Decode load for /status: time inside audio->loop() over a ~2 s window, % of a core, -1 when not streaming. Written
+// by the radio task, read everywhere (a plain int, single writer).
+static uint32_t load_busy_us = 0;
+static uint32_t load_window_ms = 0;
+static int load_pct = -1;
+
+// More /status diagnostics: input buffer fill (draining = the network cannot keep up; full while it still stutters =
+// the decode side), stall reconnects since boot, and the last non-title message from the audio lib (bitrate found,
+// log lines, errors — without this, unsupported codecs like the FLAC/OGG this build leaves out are invisible).
+static int buf_pct = -1;
+static uint32_t retry_count = 0;
+static char last_msg[80] = "";
 static volatile int volume_pct = 60;
 static volatile uint32_t ramp_start_ms = 0, ramp_ms = 0;
 
@@ -409,6 +422,9 @@ static void radioTask(void *)
         retries = 0;
         last_ok_ms = millis();
         strlcpy(url_cur, want_url, sizeof(url_cur));
+        xSemaphoreTake(title_mx, portMAX_DELAY);
+        last_msg[0] = 0;  // fresh stream, fresh diagnostics
+        xSemaphoreGive(title_mx);
         connect(want_station);
       } else {
         audio->stopSong();
@@ -418,16 +434,29 @@ static void radioTask(void *)
     bool streaming = rstate == RadioState::Connecting || rstate == RadioState::Playing;
     if (streaming) {
       applyVolume();
+      uint32_t t0 = micros();
       audio->loop();
+      load_busy_us += micros() - t0;
+      buf_pct = (int)(((uint64_t)audio->inBufferFilled() * 100) / audio->getInBufferSize());
+      if (load_window_ms == 0) {
+        load_window_ms = millis();
+      } else if (millis() - load_window_ms >= 2000) {
+        load_pct = (int)(((uint64_t)load_busy_us * 100) / ((uint32_t)(millis() - load_window_ms) * 1000));
+        load_busy_us = 0;
+        load_window_ms = millis();
+      }
       if (audio->isRunning()) {
         if (rstate == RadioState::Connecting) {
           rstate = RadioState::Playing;
+          Serial.printf("radio: playing %s @ %u Hz, buffer %d%%\n", audio->getCodecname(), (unsigned)audio->getSampleRate(), buf_pct);
         }
         last_ok_ms = millis();
         last_sound_ms = millis();
         retries = 0;
       } else if (millis() - last_ok_ms > STALL_RECONNECT_MS) {
         if (retries++ < MAX_RETRIES) {
+          retry_count++;
+          Serial.printf("radio: stall, retry #%u\n", (unsigned)retry_count);
           last_ok_ms = millis();
           connect(station);
         } else {
@@ -435,6 +464,11 @@ static void radioTask(void *)
           rstate = RadioState::Failed;
         }
       }
+    } else {
+      load_pct = -1;
+      load_busy_us = 0;
+      load_window_ms = 0;
+      buf_pct = -1;
     }
     if (beepActive() && !audio->isRunning()) {
       if (!amp_on) {
@@ -471,6 +505,18 @@ void Radio_Begin(I2cMasterBus *i2c, void (*amp_fn)(bool))
       xSemaphoreTake(title_mx, portMAX_DELAY);
       strlcpy(title, m.msg, sizeof(title));
       xSemaphoreGive(title_mx);
+    } else if (m.msg && m.e != Audio::evt_id3data) {  // bitrate found, log lines, decode errors
+      char clean[80];
+      strlcpy(clean, m.msg, sizeof(clean));
+      for (char *p = clean; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+          *p = '\'';  // keep the /status JSON valid
+        }
+      }
+      xSemaphoreTake(title_mx, portMAX_DELAY);
+      strlcpy(last_msg, clean, sizeof(last_msg));
+      xSemaphoreGive(title_mx);
+      Serial.printf("audio: %s\n", clean);
     }
   };
   audio = new Audio();
@@ -529,6 +575,19 @@ void Radio_Toggle()
 
 RadioState Radio_State() { return cmd_pending ? (want_on ? RadioState::Connecting : RadioState::Off) : (RadioState)rstate; }
 bool Radio_On() { return want_on; }
+int Radio_Load() { return load_pct; }  // decode load 0-100, -1 when not streaming (see the statics above)
+int Radio_Buf() { return buf_pct; }
+uint32_t Radio_Retries() { return retry_count; }
+void Radio_LastMsg(char *out, size_t len)
+{
+  if (!title_mx) {
+    out[0] = 0;
+    return;
+  }
+  xSemaphoreTake(title_mx, portMAX_DELAY);
+  strlcpy(out, last_msg, len);
+  xSemaphoreGive(title_mx);
+}
 int Radio_Station() { return station; }
 
 String Radio_Title()

@@ -30,6 +30,7 @@ inline const char *Watchdog_ResetReason()
   switch (esp_reset_reason()) {
     case ESP_RST_POWERON: return "power";
     case ESP_RST_SW: return "software";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
     case ESP_RST_PANIC: return "panic";
     case ESP_RST_INT_WDT: return "int_wdt";
     case ESP_RST_TASK_WDT: return "task_wdt";

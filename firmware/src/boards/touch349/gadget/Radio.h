@@ -20,6 +20,10 @@ void Radio_Stop();
 void Radio_Toggle();
 RadioState Radio_State();
 bool Radio_On();               // playing or trying to
+int Radio_Load();              // decode load over ~2 s, 0-100 % of a core, -1 when not streaming
+int Radio_Buf();               // stream input buffer fill, 0-100 (-1 when not streaming): draining = the network
+uint32_t Radio_Retries();      // stall reconnects since boot
+void Radio_LastMsg(char *out, size_t len);  // last message from the audio lib (bitrate found, log, errors)
 int Radio_Station();           // the station playing or last played
 String Radio_Title();          // "ARTIST - SONG" from the stream, empty if none yet
 

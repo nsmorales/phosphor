@@ -151,11 +151,11 @@ static void sendStatus()
   snprintf(knock, sizeof(knock), ",\"knock_n\":%lu,\"knock_peak\":%.3f", (unsigned long)Motion_KnockCount(), Motion_KnockPeak());
 #endif
   snprintf(json, sizeof(json),
-           "{\"name\":\"%s\",\"fw\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"mode\":\"%s\","
+           "{\"name\":\"%s\",\"fw\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"cpu_mhz\":%d,\"boot_mhz\":%d,\"radio_cpu\":%d,\"radio_buf\":%d,\"radio_retry\":%lu,\"radio_msg\":\"%s\",\"mode\":\"%s\","
            "\"temp_c\":%.2f,\"humidity\":%.1f,\"battery_v\":%.2f,\"uptime_s\":%lu,"
            "\"heap_free\":%u,\"psram_free\":%u,\"update\":\"%s\",\"update_heap\":[%u,%u],\"update_code\":%d,"
            "\"model\":\"%s\",\"width\":%d,\"height\":%d,\"format\":\"%s\",\"speaker\":%s,\"volume\":%d,\"inverted\":%s,\"display\":%d,\"brightness\":%d,\"dim\":%d,\"reset\":\"%s\",\"board_rev\":\"%s\"%s}",
-           state.name.c_str(), FW_VERSION, Net_Ip().c_str(), Net_Rssi(), mode,
+           state.name.c_str(), FW_VERSION, Net_Ip().c_str(), Net_Rssi(), getCpuFrequencyMhz(), state.boot_mhz, state.radio_cpu, state.radio_buf, (unsigned long)state.radio_retry, state.radio_msg.c_str(), mode,
            isnan(state.temp_c) ? 0.0 : state.temp_c, isnan(state.humi) ? 0.0 : state.humi, state.batt_v,
            (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), UpdateCheck_Newer(), (unsigned)uh0, (unsigned)uh1, UpdateCheck_Code(),
            board().model(), board().width(), board().height(), board().frameFormat(),
@@ -546,6 +546,17 @@ String Net_Ip()
 int Net_Rssi()
 {
   return WiFi.RSSI();
+}
+
+void Net_WifiPowerSave(bool disable_sleep)
+{
+  static bool disabled = false;
+  if (disable_sleep == disabled) {
+    return;
+  }
+  disabled = disable_sleep;
+  WiFi.setSleep(!disable_sleep);
+  Serial.printf("wifi: modem sleep %s\n", disable_sleep ? "off (streaming)" : "on");
 }
 
 void Net_ResetWifi()

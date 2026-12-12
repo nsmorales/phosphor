@@ -83,6 +83,11 @@ class Board {
   virtual void setTime(const DateTime &t) = 0;
   virtual Sensors readSensors() = 0;
   virtual bool keyDown() = 0;
+  // The back power button right now (deep sleep uses it as its wake line, so it must be up before sleeping).
+  virtual bool pwrDown() const { return false; }
+  // Enter deep sleep: parks the panel and backlight first, arms the wake source, then sleeps. Does not return — the
+  // wake is a fresh boot. Default: not supported.
+  virtual void deepSleep() {}
 };
 
 // The board this firmware is built for (defined in firmware.ino).

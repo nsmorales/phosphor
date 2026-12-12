@@ -10,3 +10,4 @@ void Study_Draw(const char *corner_text);  // advances one frame (call every ~50
 void Study_Tap();
 void Study_Reset();
 void Study_Tick();  // keeps the pomodoro running on other pages
+bool Study_Running();  // a pomodoro round or break is in progress (deep sleep waits for it)

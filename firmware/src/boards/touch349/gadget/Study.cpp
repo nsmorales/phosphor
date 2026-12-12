@@ -58,6 +58,11 @@ void Study_Reset()
   Radio_Beep(523, 60);
 }
 
+bool Study_Running()
+{
+  return running || on_break;
+}
+
 void Study_Tick()
 {
   static uint32_t seen_ver = 0;

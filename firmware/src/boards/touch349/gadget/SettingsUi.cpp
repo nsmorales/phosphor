@@ -21,7 +21,7 @@ using namespace vfd;
 // Items and texts
 // ---------------------------------------------------------------------------------------------------------------------
 
-enum Item : uint8_t { THEME, CLOCK, UNITS, LANG, BRIGHT, CITY, CYCLE, HOLIDAYS, NIGHT, PAGES, HELP, WIFI, ABOUT, ITEM_COUNT };
+enum Item : uint8_t { THEME, CLOCK, UNITS, LANG, BRIGHT, CITY, CYCLE, HOLIDAYS, NIGHT, SLEEP, PAGES, HELP, WIFI, ABOUT, ITEM_COUNT };
 
 struct ItemText {
   const char *en, *tr;            // in the list
@@ -38,6 +38,7 @@ static const ItemText ITEMS[ITEM_COUNT] = {
   { "AUTO PAGE", "OTO SAYFA", "AMBIENT PAGES TURN BY THEMSELVES", "SAHNELER KENDİLİĞİNDEN DÖNER" },
   { "HOLIDAYS", "YILBAŞI", "WINTER LIGHTS ON THE SNOW PAGE", "KAR SAYFASINDA YILBAŞI IŞIKLARI" },
   { "NIGHT DIM", "GECE KISMA", "SCREEN DIMS AT NIGHT", "EKRAN GECE KISILIR" },
+  { "DEEP SLEEP", "UYKU", "DARK + IDLE: SLEEP, PWR WAKES", "KARANLIK + BOŞTA: UYKU, PWR UYANDIRIR" },
   { "PAGES", "SAYFALAR", "TAP THE NAME: SHOW OR HIDE", "İSME DOKUN: GÖSTER YA DA GİZLE" },
   { "HELP", "YARDIM", nullptr, nullptr },
   { "WI-FI", "WI-FI", nullptr, nullptr },
@@ -329,6 +330,15 @@ static void change(int dir)
     }
     case HOLIDAYS: SettingsUi_SetHolidays((xmasMode() + dir + 3) % 3); break;
     case NIGHT: apply((String("night=") + (settings::nightMode() + dir + settings::NIGHT_MODES) % settings::NIGHT_MODES + "\n").c_str()); break;
+    case SLEEP: {
+      // 5-minute steps across 0..60, wrapping; a value set by hand (e.g. sleep=1 for a test) rounds to the next step.
+      int m = settings::sleepMin();
+      m = dir > 0 ? (m / 5 + 1) * 5 : ((m + 4) / 5 - 1) * 5;
+      if (m > 60) m = 0;
+      if (m < 0) m = 60;
+      apply("sleep=" + String(m) + "\n");
+      break;
+    }
     case PAGES: page_sel = (page_sel + dir + Gadget_PageCount()) % Gadget_PageCount(); break;
     case HELP: help_page = (help_page + dir + HELP_COUNT) % HELP_COUNT; break;
     default: return;
@@ -446,6 +456,12 @@ static void drawValue()
         value = w;
         note = String(L("SCREEN TO ", "EKRAN %")) + settings::NIGHT_DIM_PCT + L("%", "");
       }
+      break;
+    }
+    case SLEEP: {
+      int m = settings::sleepMin();
+      value = m ? String(m) + L(" MIN", " DK") : String(L("OFF", "KAPALI"));
+      note = L("NOTHING RUNNING, PWR WAKES", "HİÇBİR ŞEY ÇALIŞMASIN, PWR UYANDIRIR");
       break;
     }
     default: break;

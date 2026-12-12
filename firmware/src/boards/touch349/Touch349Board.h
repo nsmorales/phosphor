@@ -61,6 +61,8 @@ class Touch349Board : public Board {
   void setTime(const DateTime &t) override;
   Sensors readSensors() override;
   bool keyDown() override;
+  bool pwrDown() const override;
+  void deepSleep() override;
   void setBrightness(int pct, bool show_level = true) override;
   int brightness() const override { return brightness_pct_; }
   void setDim(int pct) override;

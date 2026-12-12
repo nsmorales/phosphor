@@ -47,6 +47,8 @@ constexpr int NIGHT_MODES = 4;
 constexpr int NIGHT_DIM_PCT = 15;
 int nightMode();
 bool nightWindow(int mode, int &start_min, int &end_min);  // false for "off"
+// Deep sleep after the screen has been dark and nothing is running for this many minutes; 0 = off. PWR wakes (a reboot).
+int sleepMin();
 String city();
 // Pages hidden from the ring, by page key ("radio", "snow", ...), as the comma list of the file.
 bool pageHidden(const char *key);

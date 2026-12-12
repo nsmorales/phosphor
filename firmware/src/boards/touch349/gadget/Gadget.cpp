@@ -1070,6 +1070,14 @@ static void dimTick(const DateTime &now)
 void Gadget_Tick(const DateTime &now)
 {
   settings::tick();
+  state.radio_cpu = Radio_Load();  // decode load for /status; measured inside the radio task
+  state.radio_buf = Radio_Buf();
+  state.radio_retry = Radio_Retries();
+  char msg[80];
+  Radio_LastMsg(msg, sizeof(msg));
+  if (msg[0] && state.radio_msg != msg) {
+    state.radio_msg = msg;
+  }
   hintTick();
   dimTick(now);
   SettingsUi_Tick();
@@ -1106,6 +1114,11 @@ bool Gadget_Draws(Mode m)
   return m == Mode::Clock || m == Mode::Radio || m == Mode::Weather || m == Mode::Aquarium || m == Mode::Snow || m == Mode::Timer ||
          m == Mode::Fire || m == Mode::Sea || m == Mode::Study || m == Mode::Wave || m == Mode::Lava ||
          m == Mode::Hourglass || m == Mode::Settings || m == Mode::Tools || m == Mode::Play || m == Mode::App;
+}
+
+bool Gadget_Busy()
+{
+  return alarm_on || ringing || phase != Phase::Idle || Study_Running();
 }
 
 void Gadget_Render(const DateTime &now)

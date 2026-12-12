@@ -9,6 +9,8 @@
 #include <Preferences.h>
 #include <driver/gpio.h>
 #include <driver/ledc.h>
+#include <driver/rtc_io.h>
+#include <esp_sleep.h>
 #include <driver/spi_master.h>
 #include <esp_lcd_io_spi.h>
 #include <esp_lcd_panel_io.h>
@@ -60,6 +62,7 @@
 #define VSWIPE_MIN_PX 34
 #define LONG_PRESS_MS 700
 #define TOUCH_POLL_MS 30
+#define DARK_TOUCH_POLL_MS 100  // screen off: the glass is only watched for the wake tap, a slower poll is fine
 
 #define BUTTON_DEBOUNCE_MS 30
 #define POWER_OFF_HOLD_MS 3000
@@ -259,6 +262,9 @@ void Touch349Board::initPanel()
 
 void Touch349Board::initBacklight()
 {
+  const gpio_num_t bl = (gpio_num_t)(v2_ ? V2_LCD_BL_PIN : V1_LCD_BL_PIN);
+  gpio_hold_dis(bl);           // a hold carried out of a crashed deep sleep entry would keep the pad dark forever
+  gpio_deep_sleep_hold_dis();
   ledc_timer_config_t timer = {};
   timer.speed_mode = LEDC_LOW_SPEED_MODE;
   timer.duty_resolution = LEDC_TIMER_8_BIT;
@@ -268,7 +274,7 @@ void Touch349Board::initBacklight()
   ledc_timer_config(&timer);
 
   ledc_channel_config_t channel = {};
-  channel.gpio_num = v2_ ? V2_LCD_BL_PIN : V1_LCD_BL_PIN;
+  channel.gpio_num = bl;
   channel.speed_mode = LEDC_LOW_SPEED_MODE;
   channel.channel = LEDC_CHANNEL_1;
   channel.intr_type = LEDC_INTR_DISABLE;
@@ -690,6 +696,28 @@ void Touch349Board::checkButtons(uint32_t now_ms)
 }
 
 // A tap on the glass is reported as a short key press; with the screen off the glass does nothing.
+bool Touch349Board::pwrDown() const { return digitalRead(PWR_PIN) == LOW; }
+
+// Deep sleep: the panel keeps showing whatever was pushed to its RAM last (the collapse dot), and the LEDC dies with
+// the CPU — a floating backlight line then leaks light onto it. Park the backlight line at dark and hold it through
+// sleep; on V2 the expander's backlight enable drops as well and comes back with begin() after the wake. Then the
+// wake source: the PWR button only (GPIO16 is RTC-capable; BOOT held low through the wake reboot would strap the
+// chip into the serial bootloader). Does not return — the wake is a fresh boot.
+void Touch349Board::deepSleep()
+{
+  setDuty(0);  // full dark (line sits high); LEDC stays attached so a watchdog rescue leaves the pad repairable
+  const gpio_num_t bl = (gpio_num_t)(v2_ ? V2_LCD_BL_PIN : V1_LCD_BL_PIN);
+  gpio_hold_en(bl);
+  gpio_deep_sleep_hold_en();  // digital holds only bite in deep sleep when this is on; wake resets them away
+  if (v2_ && expander_) {
+    setExpanderBit(TCA_EXIO_V2_BL_EN, false);
+  }
+  rtc_gpio_pullup_en((gpio_num_t)PWR_PIN);    // hold the button's pull-up through sleep
+  rtc_gpio_pulldown_dis((gpio_num_t)PWR_PIN);
+  esp_sleep_enable_ext1_wakeup(1ULL << PWR_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_deep_sleep_start();
+}
+
 bool Touch349Board::keyDown()
 {
   uint32_t now_ms = millis();
@@ -698,7 +726,7 @@ bool Touch349Board::keyDown()
     level_until_ms_ = 0;
     state.dirty = true;  // overlay gone: redraw what is under it
   }
-  if (now_ms - last_poll_ms_ >= TOUCH_POLL_MS) {
+  if (now_ms - last_poll_ms_ >= (display_on_ ? TOUCH_POLL_MS : DARK_TOUCH_POLL_MS)) {
     last_poll_ms_ = now_ms;
     int x = 0, y = 0;
     bool down = readTouch(x, y);

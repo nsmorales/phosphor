@@ -24,6 +24,11 @@ struct DeviceState {
   float batt_v = 0;
   int batt_pct = -1;
   bool charging = false;          // on the charger (inferred from the battery voltage)
+  int boot_mhz = 0;               // CPU clock the firmware booted at, before anything changes it; for /status
+  int radio_cpu = -1;             // radio decode load, % of a core over ~2 s (-1 when not streaming); shown in /status
+  int radio_buf = -1;             // stream input buffer fill, 0-100 (-1 when not streaming): draining = the network
+  uint32_t radio_retry = 0;       // stall reconnects since boot
+  String radio_msg;               // last message from the audio lib (bitrate found, log, errors)
 };
 
 extern DeviceState state;

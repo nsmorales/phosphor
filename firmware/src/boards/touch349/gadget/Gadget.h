@@ -35,3 +35,6 @@ bool Gadget_ButtonPressed();
 // reset | +N / -N minutes | seconds), sky (preview a Sky index, "n" suffix = night, -1 = the real one). Answers with
 // the gadget state as JSON; empty for an unknown command.
 String Gadget_Command(const String &name, const String &arg);
+// True while something is set to disturb the user later: an armed alarm, a ringing countdown, a pomodoro round or
+// break. Deep sleep waits for this to clear.
+bool Gadget_Busy();

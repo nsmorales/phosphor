@@ -64,6 +64,7 @@
 #define BRIGHTNESS_MIN_PCT 5  // below this the panel looks switched off
 #define SWIPE_MIN_PX 50
 #define VSWIPE_MIN_PX 34
+#define TAP_MAX_PX 20  // a release that moved more than this is a drag, not a tap (the same "still" the long press uses)
 #define LONG_PRESS_MS 700
 #define TOUCH_POLL_MS 30
 #define DARK_TOUCH_POLL_MS 100  // screen off: the glass is only watched for the wake tap, a slower poll is fine
@@ -684,9 +685,12 @@ void Touch349Board::trackGesture(bool down, int x, int y, uint32_t now_ms)
       Gadget_Gesture(dx < 0 ? Gesture::SwipeLeft : Gesture::SwipeRight, touch_x0_, touch_y0_);
     } else if (abs(dy) >= VSWIPE_MIN_PX && abs(dy) > abs(dx)) {
       Gadget_Gesture(dy < 0 ? Gesture::SwipeUp : Gesture::SwipeDown, touch_x0_, touch_y0_);
-    } else {
+    } else if (abs(dx) + abs(dy) < TAP_MAX_PX) {
       Gadget_Gesture(Gesture::Tap, touch_x0_, touch_y0_);
     }
+    // else: a drag too short to be a swipe and too long to be a tap is no gesture at all. Everything used to land as
+    // a tap at the touch-down point, so starting a page swipe inside the radio page (every pixel of which taps:
+    // play/pause above the station strip, a genre button in it) paused the stream or connected to a station.
   }
   touching_ = down;
 }

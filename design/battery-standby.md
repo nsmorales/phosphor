@@ -90,6 +90,10 @@ Two changes ported from an upstream fork; numbers below measured on this device 
   30 ms poll made ~330); a round of taps, swipes and a hold: 152 INT pulses → 106 reads, no edges or reads left over
   once idle again; a tap wakes the dark screen.
 
+- `firmware/src/boards/touch349/gadget/Motion.cpp`: the accelerometer task coasts at 50 Hz while the screen is dark
+  (was 500 Hz around the clock, 500 I2C reads and task wakeups a second) — nothing consumes the samples dark, and the
+  gravity/baseline filters re-converge within ~100 ms of the light returning. Measured: 500 samples/s lit, 51/s dark.
+
 Draw effect: a few mA in screen-on idle (the CPU mostly idled in `delay()` before); the real gain is the wakeup
 count and an event-driven loop that idle auto-standby and Tier 2 can build on.
 

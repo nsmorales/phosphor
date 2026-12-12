@@ -110,6 +110,9 @@ void Touch349Board::begin()
   initBacklight();
   static Touch349Board *self = this;
   Gadget_Begin(canvas_, &i2c_, [](bool on) { self->setAmp(on); });
+  // BOOT and PWR presses wake the sleeping loop at once; checkButtons() still reads and debounces the pins itself.
+  attachInterruptArg(digitalPinToInterrupt(BOOT_PIN), buttonWakeIsr, this, FALLING);
+  attachInterruptArg(digitalPinToInterrupt(PWR_PIN), buttonWakeIsr, this, FALLING);
 }
 
 // The battery switch only stays closed while EXIO6 is high; on USB power it does not matter, on battery the board
@@ -565,14 +568,23 @@ bool Touch349Board::acceptFrame(const uint8_t *buf, size_t len, uint8_t *out) co
 
 DateTime Touch349Board::now()
 {
+  // Cached: the RTC is read again only once the second it last showed should be over (wrap-safe via the int32 cast).
+  uint32_t ms = millis();
+  if (rtc_valid_ && (int32_t)(ms - rtc_read_ms_) < 1000) {
+    return rtc_cache_;
+  }
   rtcTimeStruct_t t;
   Rtc_GetTime(&t);
-  return { t.year, t.month, t.day, t.hour, t.minute, t.second };
+  rtc_cache_ = { t.year, t.month, t.day, t.hour, t.minute, t.second };
+  rtc_read_ms_ = ms;
+  rtc_valid_ = true;
+  return rtc_cache_;
 }
 
 void Touch349Board::setTime(const DateTime &t)
 {
   Rtc_SetTime(t.year, t.month, t.day, t.hour, t.minute, t.second);
+  rtc_valid_ = false;
 }
 
 Sensors Touch349Board::readSensors()
@@ -644,7 +656,14 @@ void Touch349Board::trackGesture(bool down, int x, int y, uint32_t now_ms)
 
 // PWR: tap = screen off/on, hold = power off. BOOT: tap = next brightness level (or wake), hold = Wi-Fi reset.
 // Both act on release, so a hold never also counts as a tap. A PWR press still down from switching the board on is
-// ignored until it is let go.
+// ignored until it is let go. Their ISRs only wake the sleeping loop; the pins are read and debounced here.
+void Touch349Board::buttonWakeIsr(void *)
+{
+  BaseType_t woken = pdFALSE;
+  Board_LoopWakeFromISR(&woken);
+  portYIELD_FROM_ISR(woken);
+}
+
 void Touch349Board::checkButtons(uint32_t now_ms)
 {
   bool pwr = digitalRead(PWR_PIN) == LOW;
@@ -716,6 +735,24 @@ void Touch349Board::deepSleep()
   rtc_gpio_pulldown_dis((gpio_num_t)PWR_PIN);
   esp_sleep_enable_ext1_wakeup(1ULL << PWR_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
   esp_deep_sleep_start();
+}
+
+// How long the main loop may sit still (Board::idleMs). Its interrupts (BOOT, PWR — and the touch INT on V2) end
+// the wait sooner; this is the paced background:
+// - while a finger is down, the next touch read must see the release,
+// - the brightness overlay ends: wake then, to redraw what is under it,
+// - at most 50 ms: the web server is polled from the loop too (the old pace was a fixed 5 ms lit, 40 ms dark).
+uint32_t Touch349Board::idleMs() const
+{
+  uint32_t wait = 50;
+  if (touching_) {
+    wait = min(wait, (uint32_t)TOUCH_POLL_MS);
+  }
+  if (level_until_ms_) {
+    int32_t until = (int32_t)(level_until_ms_ - millis());
+    wait = min(wait, until > 0 ? (uint32_t)until : 1u);
+  }
+  return wait;
 }
 
 bool Touch349Board::keyDown()

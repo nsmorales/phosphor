@@ -73,6 +73,7 @@ class Touch349Board : public Board {
   bool ownsPages() const override { return true; }
   void tick(const DateTime &now) override { Gadget_Tick(now); }
   uint32_t frameIntervalMs() const override { return display_on_ ? Gadget_FrameMs(state.mode) : 0; }
+  uint32_t idleMs() const override;
   String command(const String &name, const String &arg) override { return Gadget_Command(name, arg); }
   const char *settingsPage() const override { return SETTINGS_PAGE; }
   String settingsText() override { return settings::text(); }
@@ -94,6 +95,8 @@ class Touch349Board : public Board {
   bool readTouch(int &x, int &y);
   void trackGesture(bool down, int x, int y, uint32_t now_ms);
   void checkButtons(uint32_t now_ms);
+  // BOOT/PWR presses wake the sleeping loop; the press is still read and debounced in checkButtons().
+  static void buttonWakeIsr(void *arg);
   void stepBrightness();
   void powerOff();
   void setDuty(int pct);
@@ -146,6 +149,12 @@ class Touch349Board : public Board {
   bool pwr_held_ = false;   // long press already acted, ignore the release
   bool boot_held_ = false;
   bool pwr_armed_ = false;  // PWR still down from switching the board on: wait for its release first
+
+  // RTC cache: now() reads the chip only once the second it last showed should be over (the loop used to read it on
+  // every pass, ~200 times a second); setTime() drops the cache so the next read sees the new time.
+  bool rtc_valid_ = false;
+  uint32_t rtc_read_ms_ = 0;
+  DateTime rtc_cache_ = {};
 
   SemaphoreHandle_t expander_mx_ = nullptr;
 

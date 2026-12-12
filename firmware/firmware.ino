@@ -3,8 +3,10 @@
 //
 // The bar handles its own touch and back buttons (Touch349Board): swipe left/right = page, swipe up/down = volume,
 // PWR = screen off/on (hold 3 s: power off on battery), BOOT = brightness (hold 5 s: forget Wi-Fi), RESET = restart.
-// With the screen off the loop skips drawing and idles at 80 MHz (160 while the radio plays); Wi-Fi, HTTP, the radio
-// and alarms keep running. Settings > DEEP SLEEP: after dark + idle minutes the chip deep sleeps; PWR wakes it (a reboot).
+// The loop sleeps until there is work: board interrupts (touch INT, BOOT, PWR) wake it, else it waits for the next
+// frame or deadline, at most board().idleMs(). With the screen off the loop skips drawing and idles at 80 MHz
+// (160 while the radio plays); Wi-Fi, HTTP, the radio and alarms keep running. Settings > DEEP SLEEP: after dark +
+// idle minutes the chip deep sleeps; PWR wakes it (a reboot).
 
 #include "src/core/state.h"
 #include "src/core/Board.h"
@@ -25,12 +27,20 @@ Board &board()
   return instance;
 }
 
+// The loop task, sleeping until notified (see the end of loop()); board ISRs wake it through here.
+static TaskHandle_t loop_task = nullptr;
+
+void Board_LoopWakeFromISR(BaseType_t *higher_prio_woken)
+{
+  if (loop_task) {
+    vTaskNotifyGiveFromISR(loop_task, higher_prio_woken);
+  }
+}
+
 #define SENSOR_INTERVAL_MS 5000
 #define LONG_PRESS_MS 5000
 #define VOLUME_HOLD_MS 1000
 #define DOUBLE_TAP_MS 400
-#define LOOP_DELAY_MS 5
-#define DARK_LOOP_DELAY_MS 40  // standby pace; a touch or button still wakes the screen in well under 150 ms
 #ifndef STANDBY_MHZ
 #define STANDBY_MHZ 80  // dark idle clock, radio off; the S3 only accepts 80/160/240
 #endif
@@ -217,6 +227,7 @@ static void slowCpu(uint32_t mhz)
 
 void setup()
 {
+  loop_task = xTaskGetCurrentTaskHandle();  // board ISRs wake the loop through Board_LoopWakeFromISR()
   Serial.begin(115200);
   delay(300);
   state.boot_mhz = getCpuFrequencyMhz();  // before anything can change the clock; shown in /status
@@ -295,5 +306,24 @@ void loop()
       board().render(now);
     }
   }
-  delay(dark ? DARK_LOOP_DELAY_MS : LOOP_DELAY_MS);
+
+  // Sleep until there is work. A board interrupt (touch INT, BOOT, PWR) ends the wait at once; otherwise wake for
+  // the nearest of the loop's own deadlines (page timeout, next sensor read, next animation frame), or at most
+  // idleMs() — the web server is polled from this loop, so the wait stays short. (The old pace was a fixed 5 ms
+  // lit, 40 ms dark, with an RTC read on every pass.)
+  uint32_t wait_ms = board().idleMs();
+  if (state.mode_until_ms) {
+    int32_t until = (int32_t)(state.mode_until_ms - millis());
+    wait_ms = min(wait_ms, until > 0 ? (uint32_t)until : 1u);
+  }
+  int32_t until = (int32_t)(last_sensor_ms + SENSOR_INTERVAL_MS - millis());
+  wait_ms = min(wait_ms, until > 0 ? (uint32_t)until : 1u);
+  if (!dark) {
+    uint32_t frame_ms = board().frameIntervalMs();
+    if (frame_ms) {
+      int32_t frame_until = (int32_t)(last_frame_ms + frame_ms - millis());
+      wait_ms = min(wait_ms, frame_until > 0 ? (uint32_t)frame_until : 1u);
+    }
+  }
+  ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
 }

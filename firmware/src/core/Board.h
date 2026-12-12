@@ -70,6 +70,10 @@ class Board {
   virtual bool ownsPages() const { return false; }
   virtual void tick(const DateTime &now) {}
   virtual uint32_t frameIntervalMs() const { return 0; }
+  // How long the main loop may sit still between passes. The loop wakes sooner on notifications from the board's
+  // interrupts (Board_LoopWakeFromISR); this is only the paced background — keep it short enough for anything the
+  // loop is polled for (a synchronous web server, for one). Default: 5 ms, the old fixed pace.
+  virtual uint32_t idleMs() const { return 5; }
   // POST /cmd name=..&arg=..: board-specific commands; empty reply = unknown.
   virtual String command(const String &name, const String &arg) { return String(); }
   // GET /settings page, GET/POST /api/settings in the board's text format; nullptr / empty = no settings page.
@@ -92,3 +96,7 @@ class Board {
 
 // The board this firmware is built for (defined in firmware.ino).
 Board &board();
+
+// Wakes the main loop from its sleep (see idleMs). Boards call this from their interrupt handlers so a press or a
+// touch pulse is acted on at once instead of at the next idle tick. Interrupt context only.
+void Board_LoopWakeFromISR(BaseType_t *higher_prio_woken);

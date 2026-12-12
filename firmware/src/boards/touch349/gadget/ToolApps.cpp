@@ -136,12 +136,16 @@ static const char *const ICON_SCORE[] = { "############", "#..........#", "#.###
                                           "#.#.....#..#", "#.###..###.#", "#..........#", "############" };
 static const char *const ICON_LAMP[] = { "...######...", "..########..", ".##########.", ".##########.", ".##########.", ".##########.",
                                          "..########..", "...######...", "....####....", "....#..#....", "....####....", ".....##....." };
+static const char *const ICON_CHRONO[] = { ".##########.", ".#........#.", ".#........#.", "..#......#..", "...#....#...",
+                                           "....#..#....", ".....##.....", "....#..#....", "...#....#...", "..#......#..",
+                                           ".#........#.", ".##########." };
 
 static void iconLevel(int x, int y, uint16_t c) { sprite(ICON_LEVEL, 12, x, y, 4, c); }
 static void iconCoin(int x, int y, uint16_t c) { sprite(ICON_COIN, 12, x, y, 4, c); }
 static void iconBreathe(int x, int y, uint16_t c) { sprite(ICON_BREATHE, 12, x, y, 4, c); }
 static void iconScore(int x, int y, uint16_t c) { sprite(ICON_SCORE, 9, x, y + 6, 4, c); }
 static void iconLamp(int x, int y, uint16_t c) { sprite(ICON_LAMP, 12, x, y, 4, c); }
+static void iconChrono(int x, int y, uint16_t c) { sprite(ICON_CHRONO, 12, x, y, 4, c); }
 
 static Preferences tools_prefs;
 static bool tools_prefs_open = false;
@@ -773,11 +777,142 @@ static void lampDraw(const DateTime &)
 static uint32_t lampFrameMs() { return lamp_idx == LAMP_RAINBOW ? 50 : 0; }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Chrono: a timer over two keys. The green one on the right counts up, the red one on the left counts down (it keeps
+// going past zero into the negative). The key that runs shows selected (filled); a second tap on it pauses. A tap
+// elsewhere pauses, a long press zeroes.
+// ---------------------------------------------------------------------------------------------------------------------
+
+static int8_t chrono_dir = 0;    // 0 = paused, 1 = counting up, -1 = counting down
+static int32_t chrono_ms = 0;    // the value in ms while paused / when a run starts
+static uint32_t chrono_run = 0;  // millis() when the run began
+static constexpr int32_t CHRONO_CAP_MS = 86400000;  // a day in either direction is plenty
+
+static constexpr int KEY_W = 148, KEY_H = 88, KEY_Y = (H - KEY_H) / 2;
+static constexpr int KEY_LX = 20, KEY_RX = W - KEY_LX - KEY_W;  // left = red / down, right = green / up
+static constexpr int SEG_W = 48, SEG_H = 84, SEG_T = 10, SEG_GAP = 8;      // the 7-segment digits
+static constexpr int MD_W = 40, MD_H = 84, MD_GAP = 8;                     // the machine themes' digits
+
+static int32_t chronoValue()
+{
+  if (!chrono_dir) return chrono_ms;
+  uint32_t d = millis() - chrono_run;
+  return chrono_ms + (int32_t)(d > (uint32_t)CHRONO_CAP_MS ? CHRONO_CAP_MS : d) * chrono_dir;
+}
+
+// M:SS; a '-' leads once it counts below zero.
+static void chronoText(char *buf, int n, int32_t v)
+{
+  bool neg = v < 0;
+  int32_t t = (neg ? -v : v) / 1000;
+  snprintf(buf, n, "%s%ld:%02ld", neg ? "-" : "", (long)(t / 60), (long)(t % 60));
+}
+
+static int chronoSegW(const char *s, int w, int t, int gap)
+{
+  int n = 0;
+  for (; *s; s++) n += (*s == ':' ? t : w) + gap;
+  return n - gap;
+}
+
+static bool inKey(int x, int y, int kx)
+{
+  return x >= kx - 12 && x < kx + KEY_W + 12 && y >= KEY_Y - 12 && y < KEY_Y + KEY_H + 12;
+}
+
+static void chronoRun(int8_t dir)
+{
+  chrono_ms = chronoValue();
+  chrono_dir = chrono_dir == dir ? (int8_t)0 : dir;  // the running key pauses on a second tap
+  chrono_run = millis();
+  Radio_Beep(chrono_dir > 0 ? 880 : chrono_dir < 0 ? 660 : 523, 40);
+  state.dirty = true;
+}
+
+static bool chronoGesture(Gesture g, int x, int y)
+{
+  if (g == Gesture::Tap) {
+    if (inKey(x, y, KEY_LX)) chronoRun(-1);
+    else if (inKey(x, y, KEY_RX)) chronoRun(1);
+    else if (chrono_dir) chronoRun(chrono_dir);  // a tap on the timer pauses it
+    return true;
+  }
+  if (g == Gesture::LongPress) {  // back to zero
+    chrono_dir = 0;
+    chrono_ms = 0;
+    Radio_Beep(523, 50);
+    state.dirty = true;
+    return true;
+  }
+  return false;
+}
+
+// A color at a fraction of its brightness (the idle keys).
+static uint16_t shade(uint16_t c, int num, int den)
+{
+  return rgb(((c >> 11) & 0x1F) * 255 / 31 * num / den, ((c >> 5) & 0x3F) * 255 / 63 * num / den, (c & 0x1F) * 255 / 31 * num / den);
+}
+
+// One of the two keys: filled with its color while it runs (selected), a quiet outline while idle.
+static void chronoKey(int x, const char *label, uint16_t c, bool on)
+{
+  int tx = x + (KEY_W - textWidth(label, 3)) / 2, ty = KEY_Y + (KEY_H - 21) / 2;
+  if (machine()) {
+    MachineFont font;
+    rect(x, KEY_Y, KEY_W, KEY_H, rgb(0, 0, 0));
+    frame(x, KEY_Y, KEY_W, KEY_H, on ? minks().bright : shade(c, 1, 2));
+    text(label, tx, ty, 3, Ink{ on ? rgb(0, 0, 0) : shade(c, 1, 2) });
+    return;
+  }
+  if (on) {
+    rect(x, KEY_Y, KEY_W, KEY_H, c);
+    frame(x - 2, KEY_Y - 2, KEY_W + 4, KEY_H + 4, HALO);
+    text(label, tx, ty, 3, Ink{ BG });
+  } else {
+    frame(x, KEY_Y, KEY_W, KEY_H, shade(c, 2, 5));
+    text(label, tx, ty, 3, Ink{ shade(c, 1, 2) });
+  }
+}
+
+// The stars behind the machine versions, like the coin and the breathing box.
+static void chronoMachine(const char *buf, bool neg)
+{
+  MachineFont font;
+  MachineInk k = minks();
+  msky("stars");
+  chronoKey(KEY_LX, L("DOWN", "GERİ"), rgb(240, 72, 56), chrono_dir < 0);
+  chronoKey(KEY_RX, L("UP", "İLERİ"), rgb(102, 204, 68), chrono_dir > 0);
+  int n = (int)strlen(buf);
+  int w = n * (MD_W + MD_GAP) - MD_GAP;
+  MachineDigits_Draw(String(buf), (KEY_LX + KEY_W + KEY_RX - w) / 2, (H - MD_H) / 2, MD_W, MD_H, MD_GAP, neg);
+  if (!chrono_dir) mtext(L("PAUSED", "DURAKLADI"), KEY_LX + KEY_W, 12, 2, k.dim, KEY_RX - KEY_LX - KEY_W);
+}
+
+static void chronoDraw(const DateTime &)
+{
+  int32_t v = chronoValue();
+  char buf[16];
+  chronoText(buf, sizeof(buf), v);
+  if (machine()) return chronoMachine(buf, v < 0);
+  clear();
+  chronoKey(KEY_LX, L("DOWN", "GERİ"), rgb(240, 72, 56), chrono_dir < 0);
+  chronoKey(KEY_RX, L("UP", "İLERİ"), rgb(102, 204, 68), chrono_dir > 0);
+  Ink ink = v < 0 ? Ink{ HOT, HOTH, GHOST } : Ink{ LIT, HALO, GHOST };
+  seg(buf, (KEY_LX + KEY_W + KEY_RX - chronoSegW(buf, SEG_W, SEG_T, SEG_GAP)) / 2, (H - SEG_H) / 2, SEG_W, SEG_H, SEG_T, SEG_GAP, ink);
+  if (!chrono_dir) {
+    const char *p = L("PAUSED", "DURAKLADI");
+    text(p, textX(p, 2, KEY_LX + KEY_W, KEY_RX), 12, 2, DIM_INK);
+  }
+}
+
+static uint32_t chronoFrameMs() { return chrono_dir ? 200 : 0; }
+
+// ---------------------------------------------------------------------------------------------------------------------
 
 const App APP_LEVEL = { "level", "LEVEL", "TERAZİ", iconLevel, false, false, levelEnter, nullptr, levelDraw, levelGesture, nullptr, levelFrameMs };
 const App APP_COIN = { "coin", "COIN", "YAZI-TURA", iconCoin, false, false, coinEnter, nullptr, coinDraw, coinGesture, coinTick, coinFrameMs };
 const App APP_BREATHE = { "breathe", "BREATHE", "NEFES", iconBreathe, false, false, breatheEnter, nullptr, breatheDraw, breatheGesture, breatheTick, breatheFrameMs };
 const App APP_SCORE = { "score", "SCORE", "SKOR", iconScore, false, false, nullptr, nullptr, scoreDraw, scoreGesture, scoreTick, scoreFrameMs };
 const App APP_LAMP = { "lamp", "LAMP", "LAMBA", iconLamp, false, true, lampEnter, lampExit, lampDraw, lampGesture, lampTick, lampFrameMs };
+const App APP_CHRONO = { "chrono", "CHRONO", "KRONO", iconChrono, false, false, nullptr, nullptr, chronoDraw, chronoGesture, nullptr, chronoFrameMs };
 
 #endif

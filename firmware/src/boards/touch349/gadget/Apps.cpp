@@ -13,7 +13,7 @@
 
 using namespace vfd;
 
-static const App *const TOOLS[] = { &APP_LEVEL, &APP_COIN, &APP_BREATHE, &APP_SCORE, &APP_LAMP };
+static const App *const TOOLS[] = { &APP_LEVEL, &APP_COIN, &APP_BREATHE, &APP_SCORE, &APP_LAMP, &APP_CHRONO };
 // The Play page joins the ring once this lists a game.
 static const App *const PLAY[] = {
   &APP_FENER,

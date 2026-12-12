@@ -1,7 +1,7 @@
 #pragma once
 
 // QMI8658 motion sensor (accelerometer only) on the main I2C bus: where "down" is on the screen, shakes and knocks on
-// the desk. Sampled at 1 kHz by its own task.
+// the desk. Sampled by its own task at 500 Hz while the screen is lit, 50 Hz dark.
 
 #include <Arduino.h>
 #include "../../../hw/i2c_bsp.h"

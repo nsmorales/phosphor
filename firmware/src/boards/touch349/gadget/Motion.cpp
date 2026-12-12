@@ -1,6 +1,7 @@
 #ifdef BOARD_TOUCH349
 
 #include "Motion.h"
+#include "../../../core/Board.h"
 
 #define QMI_ADDR 0x6b
 #define REG_WHO_AM_I 0x00  // 0x05
@@ -17,6 +18,9 @@
 // how far the magnitude jumps off a slow baseline and keeps the peak, so it sees the spike however short it is. The
 // hardware tap engine was not used: it needs a CTRL9 command sequence and tuned thresholds, reports on an interrupt line
 // this board does not wire, and is made for the device being tapped, not for a table.
+// With the screen dark the task coasts at 50 Hz: nothing consumes the samples then (knocks scare fish nobody is looking
+// at), and the gravity/baseline filters re-converge within ~100 ms of the light coming back. That is ~450 fewer I2C
+// reads and task wakeups a second on the standby power budget.
 static I2cMasterBus *bus = nullptr;
 static i2c_master_dev_handle_t dev = nullptr;
 static bool ok = false;
@@ -50,7 +54,7 @@ static void sampleTask(void *)
   uint32_t last = millis();
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
-    vTaskDelayUntil(&wake, 2);
+    vTaskDelayUntil(&wake, board().displayOn() == 1 ? 2 : 20);  // 500 Hz lit, 50 Hz dark (see above)
     uint8_t b[6];
     if (bus->i2c_read_buff(dev, REG_AX_L, b, 6) != ESP_OK) continue;
     uint32_t now = millis();

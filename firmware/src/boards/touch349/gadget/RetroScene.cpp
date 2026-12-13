@@ -61,12 +61,30 @@ struct Flake {
   float floor;    // where it lands and melts into the snowfield
   bool near, big;
 };
-Flake fl[110];
+constexpr int FLAKES_N = 110;
+Flake *fl = nullptr;  // FLAKES_N of them, PSRAM
 
 struct Flame {
   float x, y, v, life;  // screen px; life 1 -> 0
 };
-Flame flames[60];
+constexpr int FLAMES_N = 60;
+Flame *flames = nullptr;  // FLAMES_N of them, PSRAM
+
+// Allocated on the first painted scene: if the PSRAM does not land, Begin reports false and the pages draw
+// their plain pixel versions, exactly as they do for a missing picture.
+bool sceneAlloc()
+{
+  fl = (Flake *)ps_malloc(FLAKES_N * sizeof(Flake));
+  flames = (Flame *)ps_malloc(FLAMES_N * sizeof(Flame));
+  if (!fl || !flames) {
+    free(fl), free(flames);  // free(nullptr) is fine, so this catches the ones that did land
+    fl = nullptr, flames = nullptr;
+    Serial.println("scene: out of memory");
+    return false;
+  }
+  memset(flames, 0, FLAMES_N * sizeof(Flame));  // life 0 = a tongue to respawn; the flakes are spawned per slide
+  return true;
+}
 
 float frand() { return (esp_random() & 0xffff) / 65535.0f; }
 uint32_t hash32(uint32_t v)
@@ -173,7 +191,7 @@ void snowPainted(const Entry &e)
   int step = max(1, (int)p[10]);
   bool move = frame_no % step == 0;
   float dt = 0.05f * step;
-  int n = min((int)p[8], (int)(sizeof(fl) / sizeof(fl[0])));
+  int n = min((int)p[8], FLAKES_N);
   for (int i = 0; i < n; i++) {
     Flake &f = fl[i];
     if (move) {
@@ -206,7 +224,8 @@ void firePainted(const Entry &e)
     }
   // flames: tongues rise from the logs, a hot core low and thin tips high
   int x0 = p[0], y0 = p[1], x1 = p[2], y1 = p[3];
-  for (auto &f : flames) {
+  for (int i = 0; i < FLAMES_N; i++) {
+    Flame &f = flames[i];
     if (f.life <= 0) {
       f.x = x0 + (x1 - x0) * (0.15f + 0.7f * (frand() + frand()) / 2);
       f.y = y1 - 2;
@@ -358,9 +377,10 @@ bool RetroScene_Begin(RetroArt scene)
   if (!e) return false;
   if (decoded != img) decode(img);
   if (!bg) return false;
+  if (!fl && !sceneAlloc()) return false;
   if (cur != e) {
     cur = e;
-    for (auto &f : fl) spawnFlake(f, *e, false);
+    for (int i = 0; i < FLAKES_N; i++) spawnFlake(fl[i], *e, false);
   }
   frame_no++;
   if (Motion_Ok()) {

@@ -52,7 +52,8 @@ static int bolt_x[20];
 struct Drop {
   float x, y;
 };
-static Drop rain[170];
+static constexpr int RAIN_N = 170;
+static Drop *rain = nullptr;  // RAIN_N of them, PSRAM, filled when a storm starts
 static int star_t = -1;
 static float star_x, star_y, star_dx, star_dy;
 static float roll = 0, roll_v = 0;  // the boat's lean, radians
@@ -69,8 +70,14 @@ void Seaside_Hold()
   storm = !storm;
   storm_end = frame_no + 1800;  // 90 s
   flash_next = frame_no + 20 + esp_random() % 40;
-  if (storm)
-    for (auto &d : rain) d = { (float)(esp_random() % (W + 40)), (float)(esp_random() % HORIZON) };
+  if (storm) {
+    if (!rain && !(rain = (Drop *)ps_malloc(RAIN_N * sizeof(Drop)))) {
+      storm = false;  // out of PSRAM: the weather stays clear
+      Serial.println("sea: out of memory");
+    } else
+      for (int i = 0; i < RAIN_N; i++)
+        rain[i] = { (float)(esp_random() % (W + 40)), (float)(esp_random() % HORIZON) };
+  }
   RetroScene_Stir(1.5f);  // with the theme's picture: the sea gets rough
 }
 
@@ -152,7 +159,9 @@ static void stormSkyOver()
 
 static void stormRain()
 {
-  for (auto &d : rain) {
+  if (!rain) return;
+  for (int i = 0; i < RAIN_N; i++) {
+    Drop &d = rain[i];
     d.y += 3.6f;
     d.x -= 1.3f;
     if (d.y > SHORE + 18 || d.x < -4) d = { (float)(esp_random() % (W + 40)), -(float)(esp_random() % 12) };

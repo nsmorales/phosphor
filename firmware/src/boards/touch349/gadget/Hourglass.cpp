@@ -14,7 +14,7 @@ static constexpr int S = 4, CW = 21, CH = 72, NECK = 36;  // rows < NECK: the "u
 static constexpr int OX = (PW - CW * S) / 2, OY = (PH - CH * S) / 2;
 static const int DURATIONS[] = { 5, 10, 15, 20 };
 
-static uint8_t grid[CH][CW];  // 0 empty, 1/2 sand shades, | 0x80 moved this frame
+static uint8_t (*grid)[CW] = nullptr;  // CH rows, PSRAM; 0 empty, 1/2 sand shades, | 0x80 moved this frame
 static int8_t half[CH];       // inside a row: |x - CW/2| <= half
 static int dur_idx = 1, dir = 1, total = 0;
 static float acc = 0;
@@ -31,9 +31,13 @@ static uint32_t rnd()
 
 static bool inside(int x, int y) { return y >= 0 && y < CH && abs(x - CW / 2) <= half[y]; }
 
-static void refill()
+static bool refill()
 {
-  memset(grid, 0, sizeof(grid));
+  if (!grid && !(grid = (uint8_t (*)[CW])ps_malloc((size_t)CW * CH))) {
+    Serial.println("hourglass: out of memory");
+    return false;
+  }
+  memset(grid, 0, (size_t)CW * CH);
   int cap = 0;
   for (int y = 0; y < NECK; y++) cap += 2 * half[y] + 1;
   int want = cap * 72 / 100;
@@ -46,6 +50,7 @@ static void refill()
   }
   acc = 0;
   beeped = false;
+  return true;
 }
 
 static void hgInit()
@@ -56,7 +61,7 @@ static void hgInit()
     if (d > 0.9f) hw *= 1 - (d - 0.9f) * 2.5f;  // round off the ends
     half[y] = (int8_t)hw;
   }
-  refill();
+  if (!refill()) return;
   ready = true;
 }
 
@@ -334,6 +339,7 @@ static void vfdGlass()
 void Hourglass_Draw(const char *)
 {
   if (!ready) hgInit();
+  if (!grid) return;  // out of memory: draw nothing
   uint32_t now = millis();
   float dt = constrain((now - last_ms) / 1000.0f, 0.0f, 0.2f);
   last_ms = now;

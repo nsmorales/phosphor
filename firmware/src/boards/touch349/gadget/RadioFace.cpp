@@ -204,26 +204,39 @@ static void buildPose(Cells &g, Pose p)
   }
 }
 
-// Poses are built once, 26 bits a row.
-static uint32_t poses[POSE_COUNT][CH];
+// Poses are built once, 26 bits a row. The poses and the cell screen live in PSRAM, allocated with the first
+// radio frame: about 2.5 KB that used to sit in internal RAM even when the radio page was never shown. If the
+// allocations fail, the page draws without its companion.
+static uint32_t (*poses)[CH] = nullptr;  // POSE_COUNT rows, PSRAM
 static bool poses_built = false;
+static Cells *cells = nullptr;  // PSRAM
+
+static bool faceAlloc()
+{
+  poses = (uint32_t (*)[CH])ps_malloc(POSE_COUNT * CH * sizeof(uint32_t));
+  cells = (Cells *)ps_malloc(sizeof(Cells));
+  if (!poses || !cells) {
+    free(poses), free(cells);  // free(nullptr) is fine, so this catches the ones that did land
+    poses = nullptr, cells = nullptr;
+    Serial.println("radio: out of memory");
+    return false;
+  }
+  return true;
+}
 
 static void buildPoses()
 {
-  static Cells g;
   for (int p = 0; p < POSE_COUNT; p++) {
-    buildPose(g, (Pose)p);
+    buildPose(*cells, (Pose)p);  // the cell screen doubles as the scratch pad here; buildPose clears it first
     for (int j = 0; j < CH; j++) {
       uint32_t row = 0;
       for (int i = 0; i < CW; i++)
-        if (g.v[j][i]) row |= 1u << i;
+        if (cells->v[j][i]) row |= 1u << i;
       poses[p][j] = row;
     }
   }
   poses_built = true;
 }
-
-static Cells cells;
 
 static void drawCells()
 {
@@ -232,15 +245,15 @@ static void drawCells()
   const uint16_t waiting = theme::current() == theme::AMIGA ? px::rgb(153, 153, 170) : DIM;
   for (int j = 0; j < CH; j++)
     for (int i = 0; i < CW; i++)
-      if (theme::current() == theme::VFD && !cells.v[j][i]) rect(x0 + i * PITCH, y0 + j * PITCH, 2, 2, FAINT);
+      if (theme::current() == theme::VFD && !cells->v[j][i]) rect(x0 + i * PITCH, y0 + j * PITCH, 2, 2, FAINT);
   for (int j = 0; j < CH; j++)
     for (int i = 0; i < CW; i++) {
-      uint8_t k = cells.v[j][i];
+      uint8_t k = cells->v[j][i];
       if (k == 1 || k == 3) rect(x0 + i * PITCH - 1, y0 + j * PITCH - 1, 4, 4, k == 3 ? HOTH : HALO);
     }
   for (int j = 0; j < CH; j++)
     for (int i = 0; i < CW; i++) {
-      uint8_t k = cells.v[j][i];
+      uint8_t k = cells->v[j][i];
       if (k) rect(x0 + i * PITCH, y0 + j * PITCH, 2, 2, k == 1 ? LIT : k == 2 ? waiting : HOT);
     }
 }
@@ -274,12 +287,12 @@ static void dancers()
     }
   }
   uint8_t ink = playing ? 1 : 2;  // waiting for music: dim
-  cells.clear();
+  cells->clear();
   for (int j = 0; j < CH; j++) {
     int y = j - hop;
     if (y < 0) continue;
     for (int i = 0; i < CW; i++)
-      if (poses[p][j] >> i & 1) cells.v[y][i] = ink;
+      if (poses[p][j] >> i & 1) cells->v[y][i] = ink;
   }
   drawCells();
 }
@@ -291,7 +304,7 @@ static void miniDigit(int d, int x, int y, uint8_t k)
 {
   for (int j = 0; j < 5; j++)
     for (int i = 0; i < 3; i++)
-      if (MINI[d] >> (14 - (j * 3 + i)) & 1) cells.set(x + i, y + j, k);
+      if (MINI[d] >> (14 - (j * 3 + i)) & 1) cells->set(x + i, y + j, k);
 }
 
 static uint32_t tape_ms = 0, tape_last = 0;  // how long the tape has been playing
@@ -303,23 +316,23 @@ static void cassette()
   if (playing && tape_last) tape_ms += now - tape_last;
   tape_last = now;
 
-  cells.clear();
+  cells->clear();
   // shell, label stripe, window, the slanted bottom with its two holes; it sits high, the counter under it
   const int T = 2;  // top row of the shell
-  cells.rect(0, T, CW, 1, 2);
-  cells.rect(0, T + 17, CW, 1, 2);
-  cells.rect(0, T, 1, 18, 2);
-  cells.rect(CW - 1, T, 1, 18, 2);
-  cells.rect(2, T + 2, 22, 2, 1);
-  cells.rect(4, T + 5, 18, 1, 2);
-  cells.rect(4, T + 13, 18, 1, 2);
-  cells.rect(4, T + 5, 1, 9, 2);
-  cells.rect(21, T + 5, 1, 9, 2);
-  cells.rect(7, T + 14, 12, 1, 2);
-  cells.set(6, T + 15, 2);
-  cells.set(19, T + 15, 2);
-  cells.set(9, T + 16, 1);
-  cells.set(16, T + 16, 1);
+  cells->rect(0, T, CW, 1, 2);
+  cells->rect(0, T + 17, CW, 1, 2);
+  cells->rect(0, T, 1, 18, 2);
+  cells->rect(CW - 1, T, 1, 18, 2);
+  cells->rect(2, T + 2, 22, 2, 1);
+  cells->rect(4, T + 5, 18, 1, 2);
+  cells->rect(4, T + 13, 18, 1, 2);
+  cells->rect(4, T + 5, 1, 9, 2);
+  cells->rect(21, T + 5, 1, 9, 2);
+  cells->rect(7, T + 14, 12, 1, 2);
+  cells->set(6, T + 15, 2);
+  cells->set(19, T + 15, 2);
+  cells->set(9, T + 16, 1);
+  cells->set(16, T + 16, 1);
 
   // tape (accent color) moves from the left reel to the right one over 30 minutes, then starts again
   float p = (tape_ms % 1800000) / 1800000.0f;
@@ -327,14 +340,14 @@ static void cassette()
   const float cy = T + 9;
   int step = playing ? (tape_ms / 420) % 8 : 0;  // a slow, steady turn
   for (int r = 0; r < 2; r++) {
-    cells.disc(cx[r] + 0.5f, cy + 0.5f, pack[r], 3);
+    cells->disc(cx[r] + 0.5f, cy + 0.5f, pack[r], 3);
     for (int k = 0; k < 8; k++) {  // the hub: alternate dots chase round while it turns
       float a = k * PI / 4;
-      cells.set(cx[r] + cosf(a) * 1.4f, cy + sinf(a) * 1.4f, (k + step) % 2 ? 1 : 0);
+      cells->set(cx[r] + cosf(a) * 1.4f, cy + sinf(a) * 1.4f, (k + step) % 2 ? 1 : 0);
     }
-    cells.set(cx[r], cy, 1);
+    cells->set(cx[r], cy, 1);
   }
-  cells.rect(9, (int)cy + 3, 8, 1, 3);  // the tape crossing the window between the reels
+  cells->rect(9, (int)cy + 3, 8, 1, 3);  // the tape crossing the window between the reels
 
   // counter: minutes of tape played
   int n = (tape_ms / 60000) % 1000;
@@ -346,6 +359,7 @@ static void cassette()
 
 void RadioFace_DrawSlot()
 {
+  if (!cells && !faceAlloc()) return;  // out of PSRAM: the page draws without its companion
   load();
   if (theme::current() == theme::ATARI) clip(RADIO_SLOT_X - 1, 34, RADIO_SLOT_X + 79, 126);
   if (slot == DANCERS) dancers();

@@ -29,7 +29,8 @@ static uint32_t frame_no = 0;
 struct Drop {
   float x, y, v;
 };
-static Drop drops[70];
+static constexpr int DROPS_N = 70;
+static Drop *drops = nullptr;  // DROPS_N of them, PSRAM, allocated on the first focus draw
 static bool drops_ready = false;
 
 static uint32_t hash32(uint32_t v)
@@ -115,12 +116,19 @@ static void window(bool rain)
         if (x >= WX && x < WX + WW - 1 && hash32(x * 13 + y * 7) % 3 == 0) set(x, y, F3), set(x + 1, y, F3);
   }
   if (!drops_ready) {
-    for (auto &d : drops) d = { WX + frand() * WW, WY + frand() * WH, 0.15f + frand() * 0.25f };
-    drops_ready = true;
+    drops = (Drop *)ps_malloc(DROPS_N * sizeof(Drop));
+    if (drops) {
+      for (int i = 0; i < DROPS_N; i++)
+        drops[i] = { WX + frand() * WW, WY + frand() * WH, 0.15f + frand() * 0.25f };
+      drops_ready = true;
+    } else {
+      Serial.println("study: out of memory");
+    }
   }
   float t = frame_no * 0.04f;
-  for (int i = 0; i < 70; i++) {
-    Drop &d = drops[i];
+  if (drops)
+    for (int i = 0; i < DROPS_N; i++) {
+      Drop &d = drops[i];
     if (rain) {
       d.y += d.v * 8;
       d.x -= 0.6f;

@@ -16,7 +16,7 @@ static uint32_t frame_no = 0;
 static bool inited = false;
 
 // The sand: each ridge is a fixed profile plus a small one-dimensional wave field, so a tap travels along it.
-static float disp[LAYERS][W], vel[LAYERS][W];
+static float (*disp)[W] = nullptr, (*vel)[W] = nullptr;  // LAYERS rows of W, PSRAM
 
 // The worm: mound, rise, hold, sink; then the sand rests before taps can call another one.
 enum class WormPhase : uint8_t { Idle, Mound, Rise, Hold, Sink };
@@ -60,14 +60,37 @@ struct Fleck {
   uint8_t layer, ph, spd;
   uint16_t x;
 };
-static Fleck flecks[96];
+static constexpr int FLECKS_N = 96;
+static Fleck *flecks = nullptr;  // FLECKS_N of them, PSRAM
 
 // Grains of sand in the air: a tap kicks a few up, the worm throws a whole spray.
 struct Grain {
   float x, y, vx, vy;
   uint8_t life;  // frames left; 0 = not in the air
 };
-static Grain grains[48];
+static constexpr int GRAINS_N = 48;
+static Grain *grains = nullptr;  // GRAINS_N of them, PSRAM
+
+// The wave field and the particles live in PSRAM, allocated on the first draw: about 9 KB that used to sit in
+// internal RAM even when the page was never shown. If any allocation fails, what did land is freed, the page is
+// logged as out of memory and Dune_Draw draws nothing (and tries again next frame).
+static bool duneAlloc()
+{
+  disp = (float (*)[W])ps_malloc(sizeof(float) * LAYERS * W);
+  vel = (float (*)[W])ps_malloc(sizeof(float) * LAYERS * W);
+  flecks = (Fleck *)ps_malloc(FLECKS_N * sizeof(Fleck));
+  grains = (Grain *)ps_malloc(GRAINS_N * sizeof(Grain));
+  if (!disp || !vel || !flecks || !grains) {
+    free(disp), free(vel), free(flecks), free(grains);  // free(nullptr) is fine, so this catches the ones that did land
+    disp = vel = nullptr, flecks = nullptr, grains = nullptr;
+    Serial.println("dune: out of memory");
+    return false;
+  }
+  memset(disp, 0, sizeof(float) * LAYERS * W);  // heap is not zeroed the way the old static arrays were
+  memset(vel, 0, sizeof(float) * LAYERS * W);
+  memset(grains, 0, GRAINS_N * sizeof(Grain));  // life 0 = not in the air; the flecks are placed in Dune_Draw
+  return true;
+}
 
 static float frand01() { return (esp_random() & 0xffff) / 65535.0f; }
 
@@ -82,8 +105,10 @@ static uint32_t hash32(uint32_t v)
 
 static void spawnGrains(float x, float y, int n, float up)
 {
+  if (!grains) return;
   for (int k = 0; k < n; k++) {
-    for (Grain &g : grains) {
+    for (int i = 0; i < GRAINS_N; i++) {
+      Grain &g = grains[i];
       if (g.life) continue;
       g = { x + (frand01() - 0.5f) * 8, y, (frand01() - 0.5f) * 2.2f, -(0.5f + frand01() * up), (uint8_t)(16 + esp_random() % 18) };
       break;
@@ -229,6 +254,7 @@ static void travelTick()
 
 void Dune_Tap(int screen_x, int screen_y)
 {
+  if (!vel) return;  // before the first draw there is no sand to kick
   int x = constrain(screen_x / 2, 1, W - 2), y = screen_y / 2;
   stir_flash = 1;
   worm_x = x;
@@ -262,7 +288,8 @@ static void sandTick()
 
 static void grainsTick()
 {
-  for (Grain &g : grains) {
+  for (int i = 0; i < GRAINS_N; i++) {
+    Grain &g = grains[i];
     if (!g.life) continue;
     g.vy += 0.14f;
     g.x += g.vx;
@@ -404,7 +431,8 @@ static void spice(Light l)
 {
   stir_flash *= 0.93f;
   float boost = l == Light::Day ? -0.4f : l == Light::Night ? 0.15f : 0.0f;
-  for (const Fleck &f : flecks) {
+  for (int i = 0; i < FLECKS_N; i++) {
+    const Fleck &f = flecks[i];
     float b = sinf(frame_no * (0.02f + f.spd * 0.0006f) + f.ph) + boost + stir_flash * 1.6f;
     int x = f.x, y = surfaceY(f.layer, x) + 1 + (f.ph & 1);
     uint8_t c = b > 1.15f ? F5 : b > 0.75f ? O1 : b > 0.3f ? F3 : b > -0.25f ? F2 : D2;
@@ -418,7 +446,8 @@ static void spice(Light l)
 
 static void grainsDraw()
 {
-  for (const Grain &g : grains) {
+  for (int i = 0; i < GRAINS_N; i++) {
+    const Grain &g = grains[i];
     if (!g.life) continue;
     set((int)g.x, (int)g.y, g.vy < 0 ? S3 : S2);  // rising grains catch the light, falling ones are in shadow
   }
@@ -455,8 +484,10 @@ static void wormDraw()
 void Dune_Draw(const char *corner_text)
 {
   if (!inited) {
+    if (!duneAlloc()) return;  // logged there; draws nothing and this is tried again next frame
     inited = true;
-    for (Fleck &f : flecks) {
+    for (int i = 0; i < FLECKS_N; i++) {
+      Fleck &f = flecks[i];
       f.layer = esp_random() % LAYERS;
       f.x = esp_random() % W;
       f.ph = esp_random();

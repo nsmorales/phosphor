@@ -531,7 +531,7 @@ static void drawRadio(const DateTime &now)
 // striped synthwave sun, a crescent with stars, drifting clouds in two layers, rain, snow, fog bands, lightning.
 
 static constexpr int SKY_X = 232, SKY_C = 100, SKY_R = 34;
-static uint16_t sky[SKY_R][SKY_C];
+static uint16_t (*sky)[SKY_C] = nullptr;  // SKY_R rows, PSRAM, allocated on the first weather draw
 
 static uint32_t hash32(uint32_t v)
 {
@@ -705,7 +705,11 @@ static void fog(uint32_t t)
 static void drawSky(Sky s, bool day)
 {
   uint32_t t = millis();
-  memset(sky, 0, sizeof(sky));
+  if (!sky && !(sky = (uint16_t (*)[SKY_C])ps_malloc((size_t)SKY_R * SKY_C * sizeof(uint16_t)))) {
+    Serial.println("weather: out of memory");
+    return;  // the page draws without the dot matrix
+  }
+  memset(sky, 0, (size_t)SKY_R * SKY_C * sizeof(uint16_t));
   switch (s) {
     case Sky::Clear:
       if (day) {

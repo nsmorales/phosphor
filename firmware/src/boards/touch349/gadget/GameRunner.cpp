@@ -80,7 +80,16 @@ struct Spr {
 
 Preferences prefs;
 bool prefs_open = false;
-Sim sim;
+Sim *sim = nullptr;  // PSRAM; placement-new'd so the Picks' constructors run
+
+static bool simAlloc()
+{
+  void *p = ps_malloc(sizeof(Sim));
+  if (!p) return false;
+  sim = new (p) Sim();
+  return true;
+}
+
 Rs rs = Rs::Ready;
 #ifdef PHOSPHOR_FRAME_DEBUG  // developer build flag (-DPHOSPHOR_FRAME_DEBUG): draws the frame times; off for everyone else
 bool show_fps = true;
@@ -105,7 +114,8 @@ void openPrefs()
 
 void startRun()
 {
-  sim.reset(esp_random(), viewCells());
+  if (!sim) return;  // no memory yet: the title screen stays up (runnerDraw keeps trying to allocate)
+  sim->reset(esp_random(), viewCells());
   new_hi = false;
   rs = Rs::Run;
   last_ms = millis();
@@ -118,7 +128,7 @@ void die()
   rs = Rs::Dead;
   dead_ms = millis();
   openPrefs();
-  uint32_t score = (uint32_t)sim.score();
+  uint32_t score = (uint32_t)sim->score();
   if (score > score_hi) {
     score_hi = score;
     new_hi = true;
@@ -491,7 +501,7 @@ void drawObstacles(float d, int s)
   int gy = GROUND_Y;
   const Scene &sn = scene_now;
   // pits and ledges first: they are part of the ground
-  for (const Ob &o : sim.obs) {
+  for (const Ob &o : sim->obs) {
     if (!o.alive || (o.type != PIT && o.type != LEDGE)) continue;
     int x = RUNNER_SX + (int)((o.x - d) * s), w = (int)(o.w * s);
     if (x > W || x + w < 0) continue;
@@ -518,7 +528,7 @@ void drawObstacles(float d, int s)
       }
     }
   }
-  for (const Ob &o : sim.obs) {
+  for (const Ob &o : sim->obs) {
     if (!o.alive || o.type == PIT || o.type == LEDGE) continue;
     int x = RUNNER_SX + (int)((o.x - d) * s);
     int w = (int)(o.w * s);
@@ -534,7 +544,7 @@ void drawObstacles(float d, int s)
       case SWARM: drawSprite(Spr SPR(SWARM_S), x, gy - (int)(7.0f * s) - (((now / 90) & 1) ? 0 : s), s, lk); break;
       case WASP: {
         // the path it will dive along, dotted: the wasp follows these dots
-        float dxr = o.x - (sim.dist + RUN_X0);
+        float dxr = o.x - (sim->dist + RUN_X0);
         for (float p = dxr - 8; p > 4; p -= 9) {
           int px_ = RUNNER_SX + (int)((p + RUN_X0 + 4) * s), py_ = gy - (int)((Sim::waspY(p) + 2.2f) * s);
           if (px_ < W) rect(px_, py_, 3, 3, guide());
@@ -571,12 +581,12 @@ void drawObstacles(float d, int s)
 
 void drawRunner(int s)
 {
-  bool duck = sim.ducking;
-  const char *const *rows = !sim.on_ground ? RUN_J : (((int)(sim.dist / 6.0f)) & 1) ? RUN_B : RUN_A;
+  bool duck = sim->ducking;
+  const char *const *rows = !sim->on_ground ? RUN_J : (((int)(sim->dist / 6.0f)) & 1) ? RUN_B : RUN_A;
   int n = 12;
   if (duck) rows = RUN_D, n = 6;
   if (rs == Rs::Ready) rows = RUN_B, n = 12;
-  int yb = GROUND_Y - (int)(sim.y * s);
+  int yb = GROUND_Y - (int)(sim->y * s);
   Look lk = runnerLook();
   if (rs == Rs::Dead) {  // the runner flashes the accent color
     lk.body = lk.accent;
@@ -594,12 +604,12 @@ void drawHud()
     dim = theme::current() == theme::ATARI ? Ink{ px::rgb(236, 236, 236) } : Ink{ 0xFFFF };
   }
   // top left: nothing that comes at the runner ever flies there
-  snprintf(b, sizeof(b), "%05lu", (unsigned long)sim.score());
+  snprintf(b, sizeof(b), "%05lu", (unsigned long)sim->score());
   text(b, 20, 14, 4, score_ink);
   snprintf(b, sizeof(b), "%s %05lu", L("HI", "REKOR"), (unsigned long)score_hi);
   text(b, 20, 46, 2, dim);
   if (rs == Rs::Run && (int32_t)(zone_until - millis()) > 0) {
-    snprintf(b, sizeof(b), "%s", zoneName(Sim::zoneOf(sim.score())));
+    snprintf(b, sizeof(b), "%s", zoneName(Sim::zoneOf(sim->score())));
     text(b, 20, 66, 2, dim);
   }
   if (show_fps) {
@@ -628,10 +638,11 @@ void centered(const char *s, int p, int yy, const Ink &ink) { text(s, (W - textW
 
 void runnerDraw(const DateTime &)
 {
+  if (!sim && !simAlloc()) { Serial.println("runner: out of memory"); return; }  // draws nothing, tried again next frame
   uint32_t t0 = millis();
   int s = sc();
-  drawBackground(Sim::zoneOf(sim.score()), (int)(sim.dist * s));
-  drawObstacles(sim.dist, s);
+  drawBackground(Sim::zoneOf(sim->score()), (int)(sim->dist * s));
+  drawObstacles(sim->dist, s);
   drawRunner(s);
   drawHud();
   Ink hot = HOT_INK, lit = LIT_INK;
@@ -648,7 +659,7 @@ void runnerDraw(const DateTime &)
     panel(24, 136);
     centered(L("GAME OVER", "OYUN BİTTİ"), 5, 36, hot);
     char b[32];
-    snprintf(b, sizeof(b), "%s %lu", new_hi ? L("NEW BEST", "YENİ REKOR") : L("SCORE", "SKOR"), (unsigned long)sim.score());
+    snprintf(b, sizeof(b), "%s %lu", new_hi ? L("NEW BEST", "YENİ REKOR") : L("SCORE", "SKOR"), (unsigned long)sim->score());
     centered(b, 3, 82, lit);
     if (millis() - dead_ms > 600) centered(L("TAP TO RETRY", "DOKUN: TEKRAR"), 2, 112, hot);
   }
@@ -673,7 +684,8 @@ void runnerEnter()
 {
   openPrefs();
   score_hi = prefs.getUInt("run_hi2", 0);
-  sim.reset(esp_random(), viewCells());
+  if (!sim && !simAlloc()) { Serial.println("runner: out of memory"); return; }  // rs stays Ready; tried again next frame
+  sim->reset(esp_random(), viewCells());
   rs = Rs::Ready;
   last_draw_ms = 0;
 }
@@ -683,9 +695,9 @@ void runnerEnter()
 void runnerTouch(bool down, int, int y)
 {
   if (rs != Rs::Run) return;
-  if (!down) sim.release();
-  else if (y < H / 2) sim.touchTop();
-  else sim.touchBottom();
+  if (!down) sim->release();
+  else if (y < H / 2) sim->touchTop();
+  else sim->touchBottom();
 }
 
 // In play the touch is used up at touch-down, so it makes no tap or swipe on release.
@@ -712,17 +724,17 @@ void runnerTick()
   last_ms = now;
   if (dt > 0.1f) dt = 0.1f;
   if (rs == Rs::Run) {
-    sim.view = viewCells();
+    sim->view = viewCells();
     float left = dt;
-    while (left > 0 && !sim.dead) {  // small steps keep the jump arc and the collision test honest
+    while (left > 0 && !sim->dead) {  // small steps keep the jump arc and the collision test honest
       float h = rmin(left, 0.008f);
-      sim.step(h);
+      sim->step(h);
       left -= h;
     }
-    uint32_t ev = sim.ev;
-    sim.ev = 0;
+    uint32_t ev = sim->ev;
+    sim->ev = 0;
     if (ev & EV_ZONE) zone_until = now + 2200;
-    if (sim.dead) {
+    if (sim->dead) {
       die();
     } else if (ev & EV_ARROW) {
       Radio_Beep(1500, 10);
@@ -733,8 +745,8 @@ void runnerTick()
     } else if (ev & EV_DUCK) {
       Radio_Beep(420, 14);
     }
-  } else if (rs == Rs::Dead && sim.fell && sim.y > -20) {
-    sim.y -= 70.0f * dt;  // it falls into the pit
+  } else if (rs == Rs::Dead && sim->fell && sim->y > -20) {
+    sim->y -= 70.0f * dt;  // it falls into the pit
   }
 }
 

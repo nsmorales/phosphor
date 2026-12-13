@@ -28,13 +28,28 @@ struct Spark {
   float x, y, vx, vy;
   uint8_t life;  // frames left, 0 = unused
 };
-static Spark sparks[28];
+static constexpr int SPARKS_N = 28;
+static Spark *sparks = nullptr;  // SPARKS_N of them, PSRAM, allocated with the first draw
+
+static bool sparksAlloc()
+{
+  sparks = (Spark *)ps_malloc(SPARKS_N * sizeof(Spark));
+  if (!sparks) {
+    Serial.println("fire: out of memory");
+    return false;
+  }
+  memset(sparks, 0, SPARKS_N * sizeof(Spark));  // life 0 = unused
+  return true;
+}
+
 static int log_t = -1;     // frames since the log went on, -1 = none
 static float flare = 1.0f; // flame height factor, 1 = normal
 
 static void sparkBurst(int n, float cx, float cy)
 {
-  for (auto &s : sparks) {
+  if (!sparks) return;
+  for (int i = 0; i < SPARKS_N; i++) {
+    Spark &s = sparks[i];
     if (n <= 0) break;
     if (s.life) continue;
     s = { cx + (frand() - 0.5f) * 10, cy, (frand() - 0.5f) * 2.4f, -(1.0f + frand() * 1.8f), (uint8_t)(18 + esp_random() % 22) };
@@ -44,7 +59,9 @@ static void sparkBurst(int n, float cx, float cy)
 
 static void sparksStep()
 {
-  for (auto &s : sparks) {
+  if (!sparks) return;
+  for (int i = 0; i < SPARKS_N; i++) {
+    Spark &s = sparks[i];
     if (!s.life) continue;
     s.x += s.vx;
     s.y += s.vy;
@@ -333,10 +350,16 @@ static void room()
 }
 
 // The cat, built from shapes: a body that breathes, a round head, ears, a tail around the front.
+static uint8_t (*catmask)[70] = nullptr;  // 30 rows, PSRAM
+
 static void cat()
 {
-  static uint8_t mask[30][70];
-  memset(mask, 0, sizeof(mask));
+  if (!catmask && !(catmask = (uint8_t (*)[70])ps_malloc((size_t)70 * 30))) {
+    Serial.println("fire: out of memory");
+    return;  // the room draws without the cat
+  }
+  uint8_t (*mask)[70] = catmask;
+  memset(mask, 0, (size_t)70 * 30);
   const int ox = 206, oy = 54;  // mask origin on screen
   float t = frame_no * 0.05f;
   bool awake = millis() < awake_until;
@@ -412,6 +435,7 @@ static void cat()
 
 void Fireplace_Draw(const char *corner_text)
 {
+  if (!sparks) sparksAlloc();  // the PSRAM particles; the fire draws without them if they did not land
   if (RetroScene_Begin(RetroArt::Fire)) {  // the theme's own picture of this scene; the new things go over it
     const int16_t *p = RetroScene_Params(RetroArt::Fire);
     if (p) FX = p[0] / 2, FY = p[1] / 2, FW = (p[2] - p[0]) / 2, FH = (p[3] - p[1]) / 2;

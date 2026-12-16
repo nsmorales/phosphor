@@ -7,7 +7,10 @@
 // something that does not like noise rises from the sand: a shai-hulud, mound first, then the rings, the maw and
 // the teeth, then back under with a spray. Hold = a thumper's beat: it calls the worm on purpose (then the sand
 // rests a while). Now and then another one just swims past hidden under the sand: a mound travels the crest, grains
-// spray off its bow, ripples trail in its wake — tap close and it dives.
+// spray off its bow, ripples trail in its wake — tap close and it dives. A guild frigate crosses the sky now and
+// then: it glides in from the nearer edge, hangs a while as if taking a bearing, then flashes and warps away, a
+// bright streak and gone. And a spice harvester crawls in from one horizon and out the other along the near crest,
+// chewing the sand — ripples behind its treads, grains off its flanks, plumes of spice smoke off its stack.
 
 #include <Arduino.h>
 

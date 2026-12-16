@@ -47,6 +47,7 @@ struct PageInfo {
 static const PageInfo PAGES[] = {
   { Mode::Clock, "clock", "CLOCK", "SAAT", false },
   { Mode::Radio, "radio", "RADIO", "RADYO", true },
+  { Mode::Player, "player", "PLAYER", "ÇALAR", true },
   { Mode::Weather, "weather", "WEATHER", "HAVA DURUMU", true },
   { Mode::Timer, "timer", "TIMER", "SAYAÇ", true },
   { Mode::Study, "study", "FOCUS", "ODAK", true },
@@ -128,6 +129,7 @@ struct Hint {
 static const Hint HINTS[] = {
   { Mode::Clock, "TAP THE BELL: ALARM ON/OFF", "ZİLE DOKUN: ALARM AÇ/KAPA" },
   { Mode::Radio, "TAP: PLAY / STOP", "DOKUN: ÇAL / DURDUR" },
+  { Mode::Player, "TAP: PLAY / PAUSE · BOTTOM: PLAYLISTS", "DOKUN: ÇAL / DURAKLAT · ALT: LİSTELER" },
   { Mode::Weather, "SWIPE LEFT/RIGHT: NEXT PAGE", "SAĞA/SOLA KAYDIR: SAYFA" },
   { Mode::Timer, "TAP: START / PAUSE", "DOKUN: BAŞLAT / DURAKLAT" },
   { Mode::Study, "TAP: START / PAUSE", "DOKUN: BAŞLAT / DURAKLAT" },
@@ -257,7 +259,7 @@ static void timerTick()
       state.dirty = true;
     } else if (millis() - egg_beep_ms > 1600) {
       egg_beep_ms = millis();
-      Radio_Beep(1318, 110, 2, 90);
+      Radio_Beep(1318, 110, 2, 90, "egg");  // the countdown finished
     }
   }
 }
@@ -269,7 +271,7 @@ static void timerStartPause()
       if (egg_set_s <= 0) return;
       egg_end_ms = millis() + egg_set_s * 1000;
       phase = Phase::Running;
-      Radio_Beep(880, 60);
+      Radio_Beep(880, 60, 1, 120, "timer");
       break;
     case Phase::Running:
       egg_left_ms = eggLeftMs();
@@ -436,6 +438,7 @@ static void drawRadio(const DateTime &now)
   int st = constrain(Radio_Station(), 0, settings::stationCount() - 1);
   const RadioStation &s = settings::station(st);
   RadioState rs = Radio_State();
+  if (Player_State() != PlayerState::Off) rs = RadioState::Off;  // the SD player owns the speaker; the radio page waits
   String gname = settings::group(s.group).name;
   gname.toUpperCase();
 
@@ -524,6 +527,140 @@ static void drawRadio(const DateTime &now)
     key.toUpperCase();
     const char *n = key.c_str();
     text(n, x + 41 - textWidth(n, 2) / 2, 143, 2, cur ? LIT_INK : GHOST_INK);
+  }
+}
+
+// The SD player: the song name along the top, big transport cells left of the radio page's equalizer, and a button
+// for every playlist along the bottom, radio-genre style. The little icon in the top bar switches between file
+// order and shuffled play.
+static void drawPlayer(const DateTime &now)
+{
+  clear();
+  PlayerState ps = Player_State();
+  int pls = Player_PlaylistCount(), pl = Player_Playlist();
+  bool on = ps == PlayerState::Playing || ps == PlayerState::Paused;
+
+  // the song, or what the player is waiting for
+  String line;
+  Ink ink = on ? Ink{ LIT, HALO, GHOST } : GHOST_INK;
+  switch (ps) {
+    case PlayerState::Off: line = L("PICK A PLAYLIST", "BİR LİSTE SEÇ"); break;
+    case PlayerState::Loading: line = String(L("READING CARD", "KART OKUNUYOR")) + String("...").substring(0, (millis() / 400) % 4); break;
+    case PlayerState::Failed: line = L("CANNOT PLAY · SKIP IT", "ÇALINAMADI · ATLAT"); ink = HOT_INK; break;
+    default: line = Player_TrackName(); if (!line.length()) line = "?"; break;
+  }
+  clip(16, 2, 408, 32);
+  int w = textWidth(line.c_str(), 4), box = 408 - 16;
+  if (w <= box) {
+    text(line.c_str(), 16, 4, 4, 3, ink);
+  } else {
+    int span = w + 60, off = (millis() / 30) % span;
+    text(line.c_str(), 16 - off, 4, 4, 3, ink);
+    text(line.c_str(), 16 - off + span, 4, 4, 3, ink);
+  }
+  noClip();
+
+  char b[40];
+  if (Player_Card()) {
+    snprintf(b, sizeof(b), "SD %d/%d", pl >= 0 ? pl + 1 : 0, pls);
+    text(b, 456, 10, 2, DIM_INK);
+  } else {
+    text(L("NO CARD", "KART YOK"), 456, 10, 2, HOT_INK);
+  }
+  text(hhmm(now).c_str(), 568, 10, 2, DIM_INK);
+  // the order icon: three lines = in file-name order, crossed lines = shuffled; it lights up when shuffle is on
+  static const char *const SEQ_ICON[6] = { "######", "######", "......", "######", "######", "......" };
+  static const char *const SHUF_ICON[6] = { "#....#", ".#..#.", "..##..", "..##..", ".#..#.", "#....#" };
+  sprite(Player_Shuffle() ? SHUF_ICON : SEQ_ICON, 6, 424, 7, 2, Player_Shuffle() ? HOT : DIM);
+
+  // volume while it changes, over the transport
+  if (volume_shown_ms && millis() - volume_shown_ms < VOLUME_SHOW_MS) {
+    drawVolumeBar(16, 84);
+  } else if (on) {
+    uint32_t pos = Player_PosSec(), len = Player_LenSec();
+    frame(16, 127, 314, 7, GHOST);
+    if (len > 0 && pos <= len) rect(18, 129, (int)min(pos * 310 / len, (uint32_t)310), 3, HOT);
+    snprintf(b, sizeof(b), "%s / %s", mss((int32_t)pos).c_str(), mss((int32_t)len).c_str());
+    text(b, 344, 126, 1, DIM_INK);
+  }
+
+  // the transport: prev, play/pause, next as big cells left of the equalizer
+  const char *lab1 = ps == PlayerState::Playing ? "PAUSE" : "PLAY";
+  bool cur1 = ps == PlayerState::Playing || ps == PlayerState::Loading;
+  static const char *const LABELS[3] = { "PREV", "", "NEXT" };
+  for (int i = 0; i < 3; i++) {
+    int x = 16 + i * 142;
+    const char *lab = i == 1 ? lab1 : LABELS[i == 0 ? 0 : 2];
+    frame(x, 44, 122, 80, i == 1 && cur1 ? DIM : GHOST);
+    text(lab, x + 61 - textWidth(lab, 3) / 2, 73, 3, 2, i == 1 && cur1 ? Ink{ LIT, HALO, GHOST } : DIM_INK);
+  }
+
+  RadioFace_DrawEq();
+
+  // a button for every playlist on the card, like the radio's genre presets
+  int shown = min(pls, 9);
+  if (!shown) {
+    frame(16, 136, 608, 28, GHOST);
+    const char *empty = Player_ScanDone() ? L("NO PLAYLISTS · TAP TO LOOK AGAIN", "LİSTE YOK · TEKRAR BAKMAK İÇİN DOKUN") : L("READING CARD...", "KART OKUNUYOR...");
+    text(empty, 320 - textWidth(empty, 2) / 2, 143, 2, GHOST_INK);
+    return;
+  }
+  int cw = (608 - (shown - 1) * 4) / shown;
+  for (int i = 0; i < shown; i++) {
+    int x = 16 + i * (cw + 4);
+    bool cur = i == pl;
+    frame(x, 136, cw, 28, cur ? DIM : GHOST);
+    String name = Player_PlaylistName(i);
+    name.toUpperCase();
+    clip(x + 1, 136, x + cw - 1, 162);
+    int p = textWidth(name.c_str(), 2) <= cw - 8 ? 2 : 1;
+    text(name.c_str(), x + cw / 2 - textWidth(name.c_str(), p) / 2, p == 2 ? 143 : 146, p, cur ? LIT_INK : GHOST_INK);
+    noClip();
+  }
+}
+
+static void tapPlayer(int x, int y)
+{
+  if (y < 26 && x >= 408 && x < 448) {  // the order icon in the top bar
+    Player_SetShuffle(!Player_Shuffle());
+    prefs.putBool("pshuf", Player_Shuffle());
+    Radio_Beep(Player_Shuffle() ? 660 : 440, 50, 1, 100, "order");
+    return;
+  }
+  if (y >= 130) {  // one button per playlist, like the radio genres
+    int n = Player_PlaylistCount();
+    if (!n) {
+      Player_Scan();  // the card was empty or missing: look again
+      return;
+    }
+    int shown = min(n, 9);
+    int cw = (608 - (shown - 1) * 4) / shown;
+    int i = (x - 16) / (cw + 4);
+    if (i >= 0 && i < shown) {
+      Player_Select(i);
+      prefs.putUChar("pl2", i);
+    }
+    return;
+  }
+  if (y >= 44 && y < 124) {  // the transport cells
+    if (x < 148) {
+      Player_Prev();
+    } else if (x < 290) {
+      if (Player_State() == PlayerState::Off) {
+        int n = Player_PlaylistCount();
+        if (n > 0) {
+          int pick = constrain(prefs.getUChar("pl2", 0), 0, n - 1);  // the one last played
+          Player_Select(pick);
+          prefs.putUChar("pl2", pick);
+        } else {
+          Player_Scan();
+        }
+      } else {
+        Player_Toggle();
+      }
+    } else if (x < 426) {
+      Player_Next();
+    }
   }
 }
 
@@ -953,6 +1090,7 @@ void Gadget_Begin(uint16_t *canvas, I2cMasterBus *bus, void (*amp)(bool))
   egg_set_s = constrain(prefs.getUShort("egg", 600), 0, 99 * 60);
   Radio_Begin(bus, amp);
   Radio_SetVolume(prefs.getUChar("volume", 30));
+  Player_SetShuffle(prefs.getBool("pshuf", false));  // the player starts in file-name order
   int st = prefs.getUChar("st2", 6);
   if (st < settings::stationCount()) {
     Radio_Play(st);  // selects it; stop right away, the radio starts silent
@@ -1010,6 +1148,7 @@ static void hintTick()
   static Mode last = Mode::Info;  // not a ring page: the first tick counts as entering the current one
   if (state.mode != last) {
     last = state.mode;
+    if (state.mode == Mode::Player) Player_Scan();  // the player page wants a fresh look at the card
     banner_until_ms = 0;
     uint32_t bit = 1u << (int)state.mode;
     if (!(hints_seen & bit)) {
@@ -1080,6 +1219,7 @@ void Gadget_Tick(const DateTime &now)
   state.radio_cpu = Radio_Load();  // decode load for /status; measured inside the radio task
   state.radio_buf = Radio_Buf();
   state.radio_retry = Radio_Retries();
+  state.sd_card = Player_Card();
   char msg[80];
   Radio_LastMsg(msg, sizeof(msg));
   if (msg[0] && state.radio_msg != msg) {
@@ -1101,7 +1241,7 @@ void Gadget_Tick(const DateTime &now)
     } else if ((!radio_by_alarm || Radio_State() != RadioState::Playing) && t > ALARM_RADIO_GRACE_MS &&
                millis() - ring_beep_ms > 2000) {
       ring_beep_ms = millis();  // no stream: plain beeps
-      Radio_Beep(1046, 140, 3, 90);
+      Radio_Beep(1046, 140, 3, 90, "alarm");
     }
   }
   for (int i = 0; i < PAGE_COUNT; i++) {  // the page on screen was just hidden (web settings): back to the clock
@@ -1118,7 +1258,7 @@ void Gadget_Tick(const DateTime &now)
 
 bool Gadget_Draws(Mode m)
 {
-  return m == Mode::Clock || m == Mode::Radio || m == Mode::Weather || m == Mode::Aquarium || m == Mode::Snow || m == Mode::Timer ||
+  return m == Mode::Clock || m == Mode::Radio || m == Mode::Player || m == Mode::Weather || m == Mode::Aquarium || m == Mode::Snow || m == Mode::Timer ||
          m == Mode::Fire || m == Mode::Sea || m == Mode::Study || m == Mode::Wave || m == Mode::Lava || m == Mode::Dune ||
          m == Mode::Hourglass || m == Mode::Settings || m == Mode::Tools || m == Mode::Play || m == Mode::App;
 }
@@ -1133,6 +1273,7 @@ void Gadget_Render(const DateTime &now)
   switch (state.mode) {
     case Mode::Clock: drawClock(now); break;
     case Mode::Radio: drawRadio(now); break;
+    case Mode::Player: drawPlayer(now); break;
     case Mode::Weather: drawWeather(); break;
     case Mode::Timer: drawTimer(); break;
     case Mode::Aquarium: {
@@ -1159,8 +1300,8 @@ void Gadget_Render(const DateTime &now)
     case Mode::App: Apps_Draw(now); break;
     default: break;
   }
-  // volume bar over the other pages while it changes (the radio page has it in its title line)
-  if (state.mode != Mode::Radio && volume_shown_ms && millis() - volume_shown_ms < VOLUME_SHOW_MS) {
+  // volume bar over the other pages while it changes (the radio and player pages draw it in their title line)
+  if (state.mode != Mode::Radio && state.mode != Mode::Player && volume_shown_ms && millis() - volume_shown_ms < VOLUME_SHOW_MS) {
     rect(140, 62, 360, 46, BG);
     frame(140, 62, 360, 46, DIM);
     drawVolumeBar(158, 78);
@@ -1185,6 +1326,7 @@ static uint32_t frameMsBase(Mode m)
   switch (m) {
     case Mode::Clock: return theme::current() == theme::C64 ? 50 : ringing ? 150 : 500;
     case Mode::Radio: return 50;
+    case Mode::Player: return 50;
     case Mode::Weather: return 60;
     case Mode::Aquarium: return 50;
     case Mode::Snow:
@@ -1222,7 +1364,7 @@ static void changeVolume(int delta)
   Radio_SetVolume(Radio_Volume() + delta);
   prefs.putUChar("volume", Radio_Volume());
   volume_shown_ms = millis();
-  if (!Radio_On()) Radio_Beep(880, 60);  // something to hear the new level by
+  if (!Radio_On()) Radio_Beep(880, 60, 1, 120, "vol");  // something to hear the new level by
   state.dirty = true;
 }
 
@@ -1241,7 +1383,7 @@ static void tapClock(int x, int y)
     return;
   }
   savePrefs();
-  Radio_Beep(alarm_on ? 1046 : 523, 60);
+  Radio_Beep(alarm_on ? 1046 : 523, 60, 1, 120, "alarm-set");
 }
 
 static void tapRadio(int x, int y)
@@ -1278,7 +1420,7 @@ static void tapTimer(int x, int y)
     } else {
       eggAddMinutes(COUNT_STEPS[i]);
     }
-    Radio_Beep(1046, 30);
+    Radio_Beep(1046, 30, 1, 120, "timer-add");
   } else {
     timerStartPause();
   }
@@ -1338,7 +1480,7 @@ void Gadget_Gesture(Gesture g, int x, int y)
       if (state.mode == Mode::Clock) {
         alarm_on = !alarm_on;
         savePrefs();
-        Radio_Beep(alarm_on ? 1046 : 523, 60);
+        Radio_Beep(alarm_on ? 1046 : 523, 60, 1, 120, "alarm-set");
       } else if (state.mode == Mode::Timer) {
         timerReset();
       } else if (state.mode == Mode::Study) {
@@ -1359,6 +1501,8 @@ void Gadget_Gesture(Gesture g, int x, int y)
         Dune_Hold();
       } else if (state.mode == Mode::Radio) {
         RadioFace_Hold(x, y);
+      } else if (state.mode == Mode::Player) {
+        if (x >= RADIO_EQ_X - 4) RadioFace_Hold(x, y);  // only the equalizer changes: this page has no companion slot
       } else if (state.mode == Mode::Settings) {
         SettingsUi_Hold();
       }
@@ -1367,6 +1511,7 @@ void Gadget_Gesture(Gesture g, int x, int y)
       switch (state.mode) {
         case Mode::Clock: tapClock(x, y); break;
         case Mode::Radio: tapRadio(x, y); break;
+        case Mode::Player: tapPlayer(x, y); break;
         case Mode::Weather:  // the next days for 12 s; a second tap goes back
           forecast_until = forecast_until && (int32_t)(millis() - forecast_until) < 0 ? 0 : millis() + 12000;
           break;
@@ -1438,6 +1583,22 @@ String Gadget_Command(const String &name, const String &arg)
       Radio_Play(constrain(arg.toInt(), 0, settings::stationCount() - 1));
     }
     prefs.putUChar("st2", Radio_Station());
+  } else if (name == "player") {
+    // the SD player: next | prev | toggle | stop | shuffle, or a playlist index (as on the PLAYER page)
+    if (arg == "stop") {
+      Player_Stop();
+    } else if (arg == "toggle") {
+      Player_Toggle();
+    } else if (arg == "next") {
+      Player_Next();
+    } else if (arg == "prev") {
+      Player_Prev();
+    } else if (arg == "shuffle") {
+      Player_SetShuffle(!Player_Shuffle());
+      prefs.putBool("pshuf", Player_Shuffle());
+    } else if (arg.length()) {
+      Player_Select(constrain(arg.toInt(), 0, max(Player_PlaylistCount() - 1, 0)));
+    }
   } else if (name == "vol") {
     if (arg.length()) {
       Radio_SetVolume(arg.toInt());
@@ -1498,16 +1659,19 @@ String Gadget_Command(const String &name, const String &arg)
   }
   state.dirty = true;
   static const char *const RS[] = { "off", "connecting", "playing", "failed" };
+  static const char *const PLAYER_STATES[] = { "off", "loading", "playing", "paused", "failed" };
   String title = Radio_Title();
   title.replace("\\", "");
   title.replace("\"", "'");
   float ax, ay, az;
   Motion_Raw(ax, ay, az);
-  char json[720];
+  char json[800];
   snprintf(json, sizeof(json),
            "{\"theme\":\"%s\",\"natural_scenes\":%s,\"radio\":\"%s\",\"station\":%d,\"station_name\":\"%s\",\"title\":\"%s\",\"volume\":%d,"
+           "\"player\":\"%s\",\"playlist\":%d,\"track\":%d,\"track_count\":%d,"
            "\"alarm\":\"%02d:%02d\",\"alarm_on\":%s,\"ringing\":%s,\"timer\":\"%s\",\"timer_state\":%d,\"accel\":[%.2f,%.2f,%.2f],%s}",
-           theme::def().key, theme::naturalScenes() ? "true" : "false", RS[(int)Radio_State()], Radio_Station(), settings::station(Radio_Station()).name.c_str(), title.c_str(), Radio_Volume(), alarm_h,
+           theme::def().key, theme::naturalScenes() ? "true" : "false", RS[(int)Radio_State()], Radio_Station(), settings::station(Radio_Station()).name.c_str(), title.c_str(), Radio_Volume(),
+           PLAYER_STATES[(int)Player_State()], Player_Playlist(), Player_Track(), Player_TrackCount(), alarm_h,
            alarm_m, alarm_on ? "true" : "false", ringing ? "true" : "false", mss((eggLeftMs() + 999) / 1000).c_str(), (int)phase, ax, ay, az, RadioFace_Status().c_str());
   return json;
 }

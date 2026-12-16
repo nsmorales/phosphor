@@ -1,14 +1,22 @@
 #ifdef BOARD_TOUCH349
 
 #include "Radio.h"
+#include "../../../core/Audio.h"  // the sound log: Radio_Beep notes every tone it is asked to play
 #include <Audio.h>
+#include <SD_MMC.h>
+#include <algorithm>
 #include <math.h>
+#include <vector>
 
 // Waveshare ESP32-S3-Touch-LCD-3.49 audio: ES8311 DAC on the main I2C bus, I2S pins as in the vendor demo.
 #define I2S_MCLK_PIN 7
 #define I2S_BCLK_PIN 15
 #define I2S_LRC_PIN 46
 #define I2S_DOUT_PIN 45
+// MicroSD slot (vendor demo): 1-bit SDMMC on its own three wires.
+#define SD_CLK_PIN 41
+#define SD_CMD_PIN 39
+#define SD_D0_PIN 40
 #define ES8311_ADDR 0x18
 #define CODEC_VOLUME 80      // DAC level; the stream volume does the rest (80 = loud, clean on this speaker)
 
@@ -46,6 +54,20 @@ static volatile uint32_t ramp_start_ms = 0, ramp_ms = 0;
 
 static SemaphoreHandle_t title_mx = nullptr;
 static char title[160] = "";
+
+static void putTitle(const String &t)  // UI-visible text, written by both the audio callback and the player
+{
+  xSemaphoreTake(title_mx, portMAX_DELAY);
+  strlcpy(title, t.c_str(), sizeof(title));
+  xSemaphoreGive(title_mx);
+}
+
+static void putMsg(const String &m)
+{
+  xSemaphoreTake(title_mx, portMAX_DELAY);
+  strlcpy(last_msg, m.c_str(), sizeof(last_msg));
+  xSemaphoreGive(title_mx);
+}
 
 // ---------- ES8311 ----------
 
@@ -355,8 +377,9 @@ static void beepMix(int16_t *stereo, int frames, bool replace)
   portEXIT_CRITICAL(&beep_mux);
 }
 
-void Radio_Beep(int hz, int ms, int count, int gap_ms)
+void Radio_Beep(int hz, int ms, int count, int gap_ms, const char *tag)
 {
+  Audio_NoteSound(tag, hz, ms, count);  // the sound log, whoever called and wherever the tone ends up
   portENTER_CRITICAL(&beep_mux);
   beep_hz = hz;
   beep_on_frames = ms * 48;
@@ -398,9 +421,255 @@ static void applyVolume()
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// microSD player
+// ---------------------------------------------------------------------------------------------------------------------
+// The card (FAT32, mounted 1-bit SDMMC on the vendor's pins) holds playlists as folders of playable files. The player
+// page scans the root, selects a folder, and plays through it in file-name order (001, 002, ...), wrapping at the end.
+// Everything runs on the radio task like a stream: the player and the radio take turns owning the speaker, never both.
+
+#define SD_MOUNT "/sdcard"
+#define SD_MAX_FILES 400
+
+static bool sd_mounted = false;
+static SemaphoreHandle_t sd_mx = nullptr;  // guards the playlist list and the loaded index (the UI reads them)
+static bool scanned = false;               // the card was scanned at least once
+static String loaded_path;                 // the folder the player loaded, so a rescan can find it again
+static std::vector<String> sd_files;       // the loaded folder's playable files, shuffled (radio task only)
+static size_t sd_pos = 0;                  // the file now playing in sd_files
+static int sd_fail_run = 0;                // files in a row that ended without ever starting
+
+struct SdPlaylist { String name; String path; };
+static std::vector<SdPlaylist> sd_playlists;
+
+static volatile bool player_active = false;  // the player owns the speaker
+static volatile bool player_paused = false;
+static volatile bool player_shuffle = false;  // file order (false) or shuffled (true)
+static volatile bool scan_pending = false;
+static volatile int player_want_pl = -1;     // set by the UI, taken by the radio task
+static volatile int player_pl = -1;          // the loaded playlist's index into sd_playlists (sd_mx)
+enum class PlayerCmd { None, Select, Next, Prev, Toggle, Stop, Reorder };
+static volatile PlayerCmd player_cmd = PlayerCmd::None;
+
+static bool sdPlayable(const String &n)
+{
+  String s = n;
+  s.toLowerCase();
+  return s.endsWith(".mp3") || s.endsWith(".m4a") || s.endsWith(".aac") || s.endsWith(".wav");
+}
+
+static bool sdEnsureMounted()
+{
+  // The mount is not trusted forever: cards get pulled and swapped, and the slot has no detect pin to tell us.
+  // A cheap probe finds the dead mount; end() releases it so the next begin() mounts whatever card is in now.
+  // It is skipped while a file is open (playing or paused) — unmounting under a reader would pull its legs away.
+  // Paths to SD_MMC are relative to the mount ("/" = the card root): the FS layer adds "/sdcard" itself.
+  if (sd_mounted && audio && rstate != RadioState::Connecting && !audio->isRunning()) {
+    if (!SD_MMC.exists("/")) {
+      SD_MMC.end();
+      sd_mounted = false;
+      Serial.println("player: card gone, releasing the mount");
+    }
+  }
+  if (sd_mounted) return true;
+  SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN);
+  sd_mounted = SD_MMC.begin(SD_MOUNT, true);  // 1-bit: the slot wires CLK, CMD and D0 only
+  if (!sd_mounted) putMsg("player: no card");
+  return sd_mounted;
+}
+
+// File-name order, the way the files are numbered: 001, 002, ... and "2" before "10" even unpadded. Digit runs
+// compare as numbers (longer run wins, then bytewise), everything else bytewise.
+static bool sdNameLess(const String &a, const String &b)
+{
+  size_t i = 0, j = 0;
+  while (i < a.length() && j < b.length()) {
+    if (isdigit((unsigned char)a[i]) && isdigit((unsigned char)b[j])) {
+      size_t i2 = i, j2 = j;
+      while (i2 < a.length() && isdigit((unsigned char)a[i2])) i2++;
+      while (j2 < b.length() && isdigit((unsigned char)b[j2])) j2++;
+      size_t la = i2 - i, lb = j2 - j;
+      if (la != lb) return la < lb;
+      int c = strncmp(a.c_str() + i, b.c_str() + j, la);
+      if (c) return c < 0;
+      i = i2;
+      j = j2;
+    } else {
+      if (a[i] != b[j]) return a[i] < b[j];
+      i++;
+      j++;
+    }
+  }
+  return a.length() < b.length();
+}
+
+// Re-orders the loaded playlist: file-name order, or shuffled with the hardware RNG. The track that plays now
+// is followed into its new position, so switching mid-song never jumps the music.
+static void sdApplyOrder()
+{
+  if (sd_files.empty()) return;
+  String keep = sd_pos < sd_files.size() ? sd_files[sd_pos] : String();
+  if (player_shuffle) {
+    for (size_t i = sd_files.size() - 1; i > 0; i--) {
+      size_t j = esp_random() % (i + 1);
+      String t = sd_files[i];
+      sd_files[i] = sd_files[j];
+      sd_files[j] = t;
+    }
+  } else {
+    std::sort(sd_files.begin(), sd_files.end(), sdNameLess);
+  }
+  sd_pos = 0;
+  for (size_t i = 0; i < sd_files.size(); i++) {
+    if (sd_files[i] == keep) {
+      sd_pos = i;
+      break;
+    }
+  }
+}
+
+static bool sdLoadFolder(const String &path)
+{
+  sd_files.clear();
+  if (!sdEnsureMounted()) return false;
+  File dir = SD_MMC.open(path);
+  if (!dir || !dir.isDirectory()) {
+    putMsg("player: folder not found");
+    return false;
+  }
+  for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+    if (f.isDirectory()) continue;
+    String p = f.path();
+    if (sdPlayable(p) && sd_files.size() < SD_MAX_FILES) sd_files.push_back(p);
+  }
+  if (sd_files.empty()) {
+    putMsg("player: folder has no MP3/M4A/AAC files");
+    return false;
+  }
+  sdApplyOrder();
+  return true;
+}
+
+static void sdPlayFile(size_t i)
+{
+  sd_pos = i;
+  String name = sd_files[i].substring(sd_files[i].lastIndexOf('/') + 1);
+  int dot = name.lastIndexOf('.');
+  if (dot > 0) name.remove(dot);
+  int id = name.lastIndexOf(" [");  // drop a trailing " [video id]" that downloaders leave
+  if (id > 0 && name.endsWith("]")) name.remove(id);
+  name.trim();
+  putTitle(name);
+  putMsg("");
+  Serial.printf("player: %s\n", sd_files[i].c_str());
+  audio->stopSong();  // whatever ran before (a radio stream, the previous track) stops here
+  if (!audio->connecttoFS(SD_MMC, sd_files[i].c_str())) {
+    Serial.println("player: would not open");
+  }
+}
+
+// Folders with a playable file directly inside are playlists, sorted by name. A rescan remaps the loaded playlist by
+// its path, so it stays selected while the list changes around it.
+static void sdScanPlaylists()
+{
+  std::vector<SdPlaylist> found;
+  if (sdEnsureMounted()) {
+    File root = SD_MMC.open("/");
+    if (root) {
+      for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+        if (!f.isDirectory()) continue;
+        String name = f.name();
+        if (name.length() && name[0] == '.') continue;
+        File d = SD_MMC.open(f.path());
+        bool has = false;
+        if (d) {
+          for (File g = d.openNextFile(); g && !has; g = d.openNextFile()) {
+            has = !g.isDirectory() && sdPlayable(String(g.name()));
+          }
+        }
+        if (has) found.push_back({ name, f.path() });
+      }
+    }
+    std::sort(found.begin(), found.end(), [](const SdPlaylist &a, const SdPlaylist &b) { return a.name < b.name; });
+  } else {
+    sd_mounted = false;  // try the mount again on the next scan or play
+  }
+  xSemaphoreTake(sd_mx, portMAX_DELAY);
+  sd_playlists = found;
+  scanned = true;
+  if (player_active && player_pl >= 0) {
+    player_pl = -1;
+    for (size_t i = 0; i < sd_playlists.size(); i++) {
+      if (sd_playlists[i].path == loaded_path) {
+        player_pl = (int)i;
+        break;
+      }
+    }
+  }
+  xSemaphoreGive(sd_mx);
+  Serial.printf("player: %d playlists on the card\n", (int)found.size());
+}
+
+static void playerRun(PlayerCmd c)
+{
+  switch (c) {
+    case PlayerCmd::Select: {
+      int want = player_want_pl;
+      String path;
+      xSemaphoreTake(sd_mx, portMAX_DELAY);
+      if (want >= 0 && want < (int)sd_playlists.size()) path = sd_playlists[want].path;
+      xSemaphoreGive(sd_mx);
+      want_on = false;  // the radio steps aside
+      audio->stopSong();  // before the folder is read, so a decoder message cannot bury the failure reason
+      if (path.length() && sdLoadFolder(path)) {
+        loaded_path = path;
+        xSemaphoreTake(sd_mx, portMAX_DELAY);
+        player_pl = want;
+        xSemaphoreGive(sd_mx);
+        player_active = true;
+        player_paused = false;
+        rstate = RadioState::Connecting;
+        sd_fail_run = 0;
+        sdPlayFile(0);
+      } else {
+        player_active = false;
+        rstate = RadioState::Failed;
+      }
+      break;
+    }
+    case PlayerCmd::Next:
+      if (player_active && !sd_files.empty()) sdPlayFile((sd_pos + 1) % sd_files.size());
+      break;
+    case PlayerCmd::Prev:
+      if (!player_active || sd_files.empty()) break;
+      if (audio->getAudioCurrentTime() > 3) sdPlayFile(sd_pos);  // a few seconds in: start this one over
+      else sdPlayFile((sd_pos + sd_files.size() - 1) % sd_files.size());
+      break;
+    case PlayerCmd::Toggle:
+      // pause in this library is "not running": pauseResume() flips that flag and reports whether it applied
+      if (player_active && audio->pauseResume()) player_paused = !player_paused;
+      break;
+    case PlayerCmd::Stop:
+      if (player_active) {
+        audio->stopSong();
+        player_active = false;
+        player_paused = false;
+        rstate = RadioState::Off;
+      }
+      break;
+    case PlayerCmd::Reorder:
+      sdApplyOrder();  // the order icon was tapped: re-sort or re-shuffle around the playing track
+      break;
+    default:
+      break;
+  }
+}
+
 static void connect(int idx)
 {
   if (idx >= 0) station = idx;
+  player_active = false;  // the radio takes the speaker back
+  player_paused = false;
   rstate = RadioState::Connecting;
   xSemaphoreTake(title_mx, portMAX_DELAY);
   title[0] = 0;
@@ -429,7 +698,18 @@ static void radioTask(void *)
       } else {
         audio->stopSong();
         rstate = RadioState::Off;
+        player_active = false;  // a radio stop stops whatever was playing
+        player_paused = false;
       }
+    }
+    if (scan_pending) {
+      scan_pending = false;
+      sdScanPlaylists();
+    }
+    if (player_cmd != PlayerCmd::None) {
+      PlayerCmd c = player_cmd;
+      player_cmd = PlayerCmd::None;
+      playerRun(c);
     }
     bool streaming = rstate == RadioState::Connecting || rstate == RadioState::Playing;
     if (streaming) {
@@ -453,7 +733,18 @@ static void radioTask(void *)
         last_ok_ms = millis();
         last_sound_ms = millis();
         retries = 0;
-      } else if (millis() - last_ok_ms > STALL_RECONNECT_MS) {
+        sd_fail_run = 0;
+      } else if (player_active && !player_paused) {
+        // the file ended (or never opened): the next one in the playlist order, around forever. While paused the
+        // library reports "not running" as well — the pause flag is what keeps this branch from skipping tracks.
+        if (++sd_fail_run >= (int)sd_files.size()) {
+          audio->stopSong();
+          putMsg("player: nothing in the playlist would open");
+          rstate = RadioState::Failed;
+        } else {
+          sdPlayFile((sd_pos + 1) % sd_files.size());
+        }
+      } else if (!player_active && millis() - last_ok_ms > STALL_RECONNECT_MS) {
         if (retries++ < MAX_RETRIES) {
           retry_count++;
           Serial.printf("radio: stall, retry #%u\n", (unsigned)retry_count);
@@ -482,7 +773,8 @@ static void radioTask(void *)
       last_sound_ms = millis();
       continue;
     }
-    bool sounding = streaming || millis() - last_sound_ms < AMP_OFF_AFTER_MS;
+    bool paused_silence = player_active && player_paused;
+    bool sounding = (streaming && !paused_silence) || millis() - last_sound_ms < AMP_OFF_AFTER_MS;
     if (sounding != amp_on) {
       amp(sounding);
       amp_on = sounding;
@@ -496,6 +788,7 @@ void Radio_Begin(I2cMasterBus *i2c, void (*amp_fn)(bool))
   bus = i2c;
   amp = amp_fn;
   title_mx = xSemaphoreCreateMutex();
+  sd_mx = xSemaphoreCreateMutex();
   spectrumInit();
   if (!codecBegin()) {
     Serial.println("radio: ES8311 not answering");
@@ -651,6 +944,85 @@ void Radio_Trace(int8_t out[RADIO_TRACE])
 {
   bool live = rstate == RadioState::Playing;
   for (int i = 0; i < RADIO_TRACE; i++) out[i] = live ? trace_out[i] : 0;
+}
+
+// ---------- microSD player ----------
+
+bool Radio_AudioOn() { return want_on || player_active; }
+
+void Player_Scan() { scan_pending = true; }
+
+bool Player_ScanDone()
+{
+  if (!sd_mx) return false;
+  xSemaphoreTake(sd_mx, portMAX_DELAY);
+  bool s = scanned;
+  xSemaphoreGive(sd_mx);
+  return s;
+}
+
+bool Player_Card() { return sd_mounted; }
+
+int Player_PlaylistCount()
+{
+  if (!sd_mx) return 0;
+  xSemaphoreTake(sd_mx, portMAX_DELAY);
+  int n = sd_playlists.size();
+  xSemaphoreGive(sd_mx);
+  return n;
+}
+
+String Player_PlaylistName(int i)
+{
+  if (!sd_mx) return String();
+  xSemaphoreTake(sd_mx, portMAX_DELAY);
+  String n = i >= 0 && i < (int)sd_playlists.size() ? sd_playlists[i].name : String();
+  xSemaphoreGive(sd_mx);
+  return n;
+}
+
+int Player_Playlist()
+{
+  if (!sd_mx) return -1;
+  xSemaphoreTake(sd_mx, portMAX_DELAY);
+  int p = player_pl;
+  xSemaphoreGive(sd_mx);
+  return p;
+}
+
+// The rest only set flags the radio task acts on (it owns the files and the codec).
+void Player_Select(int i)
+{
+  if (!ready) return;
+  player_want_pl = i;
+  player_cmd = PlayerCmd::Select;
+}
+
+void Player_Next() { player_cmd = PlayerCmd::Next; }
+void Player_Prev() { player_cmd = PlayerCmd::Prev; }
+void Player_Toggle() { player_cmd = PlayerCmd::Toggle; }
+void Player_Stop() { player_cmd = PlayerCmd::Stop; }
+
+PlayerState Player_State()
+{
+  if (!player_active) return PlayerState::Off;
+  if (rstate == RadioState::Failed) return PlayerState::Failed;
+  if (rstate == RadioState::Connecting) return PlayerState::Loading;
+  return player_paused ? PlayerState::Paused : PlayerState::Playing;
+}
+
+int Player_Track() { return player_active ? (int)sd_pos + 1 : 0; }
+int Player_TrackCount() { return player_active ? (int)sd_files.size() : 0; }
+String Player_TrackName() { return Radio_Title(); }
+uint32_t Player_PosSec() { return audio && player_active ? audio->getAudioCurrentTime() : 0; }
+uint32_t Player_LenSec() { return audio && player_active ? audio->getAudioFileDuration() : 0; }
+
+bool Player_Shuffle() { return player_shuffle; }
+
+void Player_SetShuffle(bool on)
+{
+  player_shuffle = on;
+  if (ready) player_cmd = PlayerCmd::Reorder;  // a loaded playlist re-orders around the track that plays
 }
 
 #endif

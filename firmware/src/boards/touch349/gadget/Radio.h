@@ -20,6 +20,7 @@ void Radio_Stop();
 void Radio_Toggle();
 RadioState Radio_State();
 bool Radio_On();               // playing or trying to
+bool Radio_AudioOn();          // the radio stream or the SD player holds the speaker (blocks standby and deep sleep)
 int Radio_Load();              // decode load over ~2 s, 0-100 % of a core, -1 when not streaming
 int Radio_Buf();               // stream input buffer fill, 0-100 (-1 when not streaming): draining = the network
 uint32_t Radio_Retries();      // stall reconnects since boot
@@ -52,5 +53,32 @@ static constexpr int RADIO_TRACE = 128;
 void Radio_Vu(float &left, float &right);
 void Radio_Trace(int8_t out[RADIO_TRACE]);
 
-// count beeps of hz for ms each, gap_ms apart; mixed into the radio, or played alone.
-void Radio_Beep(int hz, int ms, int count = 1, int gap_ms = 120);
+// count beeps of hz for ms each, gap_ms apart; mixed into the radio, or played alone. tag = who asked,
+// for the sound log (/status last_sound).
+void Radio_Beep(int hz, int ms, int count = 1, int gap_ms = 120, const char *tag = nullptr);
+
+// ---------- microSD player ----------
+// The card (FAT32, 1-bit SDMMC) holds playlists as folders of MP3/M4A/AAC/WAV files. The player page scans the card's
+// root, picks a folder, and plays through it in file-name order, wrapping at the end. The player and the radio share
+// the one audio task and the speaker: starting either stops the other.
+enum class PlayerState { Off, Loading, Playing, Paused, Failed };
+
+void Player_Scan();            // re-read the playlist folders (async: the radio task does it)
+bool Player_ScanDone();        // the first scan happened (until then the list is not an answer)
+bool Player_Card();            // a card is mounted
+int Player_PlaylistCount();    // folders with playable files, 0 while scanning or without a card
+String Player_PlaylistName(int i);
+void Player_Select(int i);     // start this playlist: from its first file, in file-name order
+void Player_Next();
+void Player_Prev();            // restarts the track a few seconds in, else the one before it
+void Player_Toggle();          // play / pause
+void Player_Stop();
+PlayerState Player_State();
+int Player_Playlist();         // the folder playing or paused, -1 = none
+int Player_Track();            // 1-based position in the shuffled list, 0 = nothing loaded
+int Player_TrackCount();
+String Player_TrackName();     // the file's name cleaned up (what the title shows)
+uint32_t Player_PosSec();
+uint32_t Player_LenSec();
+bool Player_Shuffle();             // false = play in file-name order, true = shuffled
+void Player_SetShuffle(bool on);   // re-orders the loaded playlist live, keeping the track that plays

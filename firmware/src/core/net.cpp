@@ -140,8 +140,8 @@ $('info').textContent=`${s.ip} · ${s.temp_c.toFixed(1)}° · ${Math.round(s.hum
 
 static void sendStatus()
 {
-  char json[960];
-  static const char *MODE_NAMES[] = { "clock", "info", "message", "image", "aquarium", "aquarium-night", "radio", "weather", "timer", "snow", "fire", "sea", "study", "wave", "lava", "hourglass", "settings", "tools", "play", "app", "dune" };
+  char json[1080];
+  static const char *MODE_NAMES[] = { "clock", "info", "message", "image", "aquarium", "aquarium-night", "radio", "weather", "timer", "snow", "fire", "sea", "study", "wave", "lava", "hourglass", "settings", "tools", "play", "app", "dune", "player" };
   const char *mode = MODE_NAMES[(int)state.mode];
   uint32_t uh0, uh1;
   UpdateCheck_Heap(uh0, uh1);
@@ -151,16 +151,16 @@ static void sendStatus()
   snprintf(knock, sizeof(knock), ",\"knock_n\":%lu,\"knock_peak\":%.3f", (unsigned long)Motion_KnockCount(), Motion_KnockPeak());
 #endif
   snprintf(json, sizeof(json),
-           "{\"name\":\"%s\",\"fw\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"cpu_mhz\":%d,\"boot_mhz\":%d,\"radio_cpu\":%d,\"radio_buf\":%d,\"radio_retry\":%lu,\"radio_msg\":\"%s\",\"mode\":\"%s\","
+           "{\"name\":\"%s\",\"fw\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"cpu_mhz\":%d,\"boot_mhz\":%d,\"radio_cpu\":%d,\"radio_buf\":%d,\"radio_retry\":%lu,\"sd\":%d,\"radio_msg\":\"%s\",\"mode\":\"%s\","
            "\"temp_c\":%.2f,\"humidity\":%.1f,\"battery_v\":%.2f,\"uptime_s\":%lu,"
            "\"heap_free\":%u,\"psram_free\":%u,\"update\":\"%s\",\"update_heap\":[%u,%u],\"update_code\":%d,"
-           "\"model\":\"%s\",\"width\":%d,\"height\":%d,\"format\":\"%s\",\"speaker\":%s,\"volume\":%d,\"inverted\":%s,\"display\":%d,\"brightness\":%d,\"dim\":%d,\"reset\":\"%s\",\"board_rev\":\"%s\"%s}",
-           state.name.c_str(), FW_VERSION, Net_Ip().c_str(), Net_Rssi(), getCpuFrequencyMhz(), state.boot_mhz, state.radio_cpu, state.radio_buf, (unsigned long)state.radio_retry, state.radio_msg.c_str(), mode,
+           "\"model\":\"%s\",\"width\":%d,\"height\":%d,\"format\":\"%s\",\"speaker\":%s,\"volume\":%d,\"inverted\":%s,\"display\":%d,\"brightness\":%d,\"dim\":%d,\"reset\":\"%s\",\"board_rev\":\"%s\",\"last_sound\":\"%s\",\"sounds\":%lu%s}",
+           state.name.c_str(), FW_VERSION, Net_Ip().c_str(), Net_Rssi(), getCpuFrequencyMhz(), state.boot_mhz, state.radio_cpu, state.radio_buf, (unsigned long)state.radio_retry, (int)state.sd_card, state.radio_msg.c_str(), mode,
            isnan(state.temp_c) ? 0.0 : state.temp_c, isnan(state.humi) ? 0.0 : state.humi, state.batt_v,
            (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), UpdateCheck_Newer(), (unsigned)uh0, (unsigned)uh1, UpdateCheck_Code(),
            board().model(), board().width(), board().height(), board().frameFormat(),
            Audio_Ready() ? "true" : "false", Audio_Volume(), state.inverted ? "true" : "false", board().displayOn(), board().brightness(), board().dimLevel(),
-           Watchdog_ResetReason(), board().boardRevision(), knock);
+           Watchdog_ResetReason(), board().boardRevision(), Audio_LastSound().c_str(), (unsigned long)Audio_SoundCount(), knock);
   server.send(200, "application/json", json);
 }
 
@@ -274,6 +274,8 @@ static void setupRoutes()
   });
 
   server.on("/beep", HTTP_POST, []() {
+    Serial.printf("[http] /beep from %s: f=%s ms=%s\n", server.client().remoteIP().toString().c_str(),
+                  server.hasArg("f") ? server.arg("f").c_str() : "880", server.hasArg("ms") ? server.arg("ms").c_str() : "300");
     if (!Audio_Ready()) {
       server.send(501, "text/plain", "no speaker\n");
       return;
@@ -281,13 +283,13 @@ static void setupRoutes()
     if (server.hasArg("vol")) {
       Audio_SetVolume(server.arg("vol").toInt());
     }
-    Audio_Beep(server.hasArg("f") ? server.arg("f").toInt() : 880, server.hasArg("ms") ? server.arg("ms").toInt() : 300);
+    Audio_Beep(server.hasArg("f") ? server.arg("f").toInt() : 880, server.hasArg("ms") ? server.arg("ms").toInt() : 300, "api");
     server.send(200, "text/plain", "OK\n");
   });
 
   // Any page by name (see MODE_NAMES); the board's own pages included.
   server.on("/page", HTTP_POST, []() {
-    static const char *NAMES[] = { "clock", "info", "message", "image", "aquarium", "aquarium-night", "radio", "weather", "timer", "snow", "fire", "sea", "study", "wave", "lava", "hourglass", "settings", "tools", "play", "app", "dune" };
+    static const char *NAMES[] = { "clock", "info", "message", "image", "aquarium", "aquarium-night", "radio", "weather", "timer", "snow", "fire", "sea", "study", "wave", "lava", "hourglass", "settings", "tools", "play", "app", "dune", "player" };
     String name = server.arg("name");
     for (int i = 0; i < (int)(sizeof(NAMES) / sizeof(NAMES[0])); i++) {
       if (name == NAMES[i]) {

@@ -141,7 +141,7 @@ static void stepVolume()
     }
   }
   Audio_SetVolume(next, true);
-  Audio_Beep(880, 150);
+  Audio_Beep(880, 150, "boot");
   showBrief("Volume", "%" + String(next));
 }
 
@@ -265,10 +265,11 @@ void loop()
     last_sensor_ms = millis();
   }
 
-  // Standby (PWR tap): no frames are drawn and the loop paces slower. The radio, Wi-Fi, HTTP, alarm and timers keep
-  // running: tick() fires the alarm (which turns the screen on itself), a tap on the glass or PWR wakes at once.
+  // Standby (PWR tap): no frames are drawn and the loop paces slower. The radio or the SD player, Wi-Fi, HTTP, the
+  // alarm and timers keep running: tick() fires the alarm (which turns the screen on itself), a tap on the glass or
+  // PWR wakes at once.
   bool dark = board().displayOn() == 0;
-  slowCpu(!dark ? 240 : (Radio_On() ? RADIO_DARK_MHZ : STANDBY_MHZ));
+  slowCpu(!dark ? 240 : (Radio_AudioOn() ? RADIO_DARK_MHZ : STANDBY_MHZ));
   // The radio needs the whole pipe: modem sleep caps TCP bursts and starves a 320 kbps stream (buffer at 0%,
   // "slow stream" stutters). It goes back on the moment the radio stops, for the battery.
   Net_WifiPowerSave(Radio_On());
@@ -279,7 +280,7 @@ void loop()
   // chip fresh (the PCF85063 RTC keeps the clock, settings survive in NVS).
   static uint32_t sleep_at_ms = 0;
   int sleep_min = settings::sleepMin();
-  bool can_sleep = dark && !Radio_On() && !Gadget_Busy() && state.mode != Mode::App && !Update.isRunning() && !board().pwrDown();
+  bool can_sleep = dark && !Radio_AudioOn() && !Gadget_Busy() && state.mode != Mode::App && !Update.isRunning() && !board().pwrDown();
   if (can_sleep && sleep_min > 0) {
     if (!sleep_at_ms) {
       sleep_at_ms = millis() + (uint32_t)sleep_min * 60000UL;

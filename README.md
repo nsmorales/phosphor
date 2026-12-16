@@ -50,6 +50,16 @@ Up to seven genre buttons; tap one again for the next station. The dancers and t
 Find stations on the settings page through [Radio Browser](https://www.radio-browser.info) or paste your own stream
 (MP3 and AAC). The alarm wakes you with it.
 
+## SD player
+
+Your own playlists without the internet: put folders with MP3, M4A or AAC files on a microSD card (FAT32), slide it
+into the slot on the back, and every folder shows up as a playlist on the **Player** page in the swipe ring. The big
+PREV / PLAY / NEXT cells skip and pause, the bottom row has a button for every folder, and each folder plays through
+in file-name order (001, 002, 003, ...). The little icon in the top bar switches to shuffled (it lights up when on).
+The track name scrolls along the top, the equalizer follows the music (hold it to change the look), and swiping away
+keeps it playing.
+[`tools/sd-playlists.py`](tools/sd-playlists.py) fills a folder from a YouTube playlist with yt-dlp.
+
 ## One page, four machines
 
 ![The snowy cabin, the fireplace and the weather in the VFD, C64-style, Amiga-style and 2600-style looks](media/readme/machines.png)
@@ -85,6 +95,7 @@ The other pages, shown here in the VFD look:
 | ![Weather](media/weather.gif) | **Weather.** Now and the next three days for your city ([Open-Meteo](https://open-meteo.com), no key). Tap for the days after. |
 | ![Timer](media/timer.gif) | **Timer.** Add or remove 1, 5 or 10 minutes by touch, up to 99; it rings at the end. |
 | ![Study](media/study.gif) | **Focus timer.** Pomodoro rounds in a little study room. |
+|  | **SD player.** Playlists as folders on a microSD card; see [SD player](#sd-player). |
 
 Pixel scenes, to leave running:
 
@@ -193,8 +204,9 @@ The main endpoints, plain HTTP on your local network (`GET /status` also tells y
 |---|---|
 | `GET /status` | JSON status (IP, page, battery, ...) |
 | `GET /screen` | the current screen, raw RGB565 640×172 |
-| `POST /page` `name=clock\|radio\|weather\|timer\|study\|hourglass\|aquarium\|snow\|fire\|sea\|wave\|lava\|tools\|play\|settings` | show a page |
+| `POST /page` `name=clock\|radio\|player\|weather\|timer\|study\|hourglass\|aquarium\|snow\|fire\|sea\|wave\|lava\|tools\|play\|settings` | show a page |
 | `POST /cmd` `name=radio arg=next\|stop\|toggle\|<index>` | radio control (also `vol`, `alarm`, `timer`) |
+| `POST /cmd` `name=player arg=next\|prev\|toggle\|stop\|shuffle\|<playlist index>` | SD player control |
 | `POST /cmd` `name=theme arg=vfd\|c64\|amiga\|atari` | change the look |
 | `POST /cmd` `name=app arg=fener\|blackjack\|runner\|level\|coin\|breathe\|score\|lamp\|close` | open an app or game, or close it |
 | `POST /text` `text=... title=... ttl=60` | show a message |

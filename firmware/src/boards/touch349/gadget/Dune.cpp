@@ -71,6 +71,14 @@ struct Grain {
 static constexpr int GRAINS_N = 48;
 static Grain *grains = nullptr;  // GRAINS_N of them, PSRAM
 
+// Puffs of spice smoke: breathed out by the harvester's stack, drifting back over its wake and thinning to dark.
+struct Puff {
+  float x, y, vx, vy;
+  uint8_t life, tot;  // frames left, and the total, for the fade
+};
+static constexpr int PUFFS_N = 26;
+static Puff *puffs = nullptr;  // PUFFS_N of them, PSRAM
+
 // The wave field and the particles live in PSRAM, allocated on the first draw: about 9 KB that used to sit in
 // internal RAM even when the page was never shown. If any allocation fails, what did land is freed, the page is
 // logged as out of memory and Dune_Draw draws nothing (and tries again next frame).
@@ -80,15 +88,17 @@ static bool duneAlloc()
   vel = (float (*)[W])ps_malloc(sizeof(float) * LAYERS * W);
   flecks = (Fleck *)ps_malloc(FLECKS_N * sizeof(Fleck));
   grains = (Grain *)ps_malloc(GRAINS_N * sizeof(Grain));
-  if (!disp || !vel || !flecks || !grains) {
-    free(disp), free(vel), free(flecks), free(grains);  // free(nullptr) is fine, so this catches the ones that did land
-    disp = vel = nullptr, flecks = nullptr, grains = nullptr;
+  puffs = (Puff *)ps_malloc(PUFFS_N * sizeof(Puff));
+  if (!disp || !vel || !flecks || !grains || !puffs) {
+    free(disp), free(vel), free(flecks), free(grains), free(puffs);  // free(nullptr) is fine, so this catches the ones that did land
+    disp = vel = nullptr, flecks = nullptr, grains = nullptr, puffs = nullptr;
     Serial.println("dune: out of memory");
     return false;
   }
   memset(disp, 0, sizeof(float) * LAYERS * W);  // heap is not zeroed the way the old static arrays were
   memset(vel, 0, sizeof(float) * LAYERS * W);
   memset(grains, 0, GRAINS_N * sizeof(Grain));  // life 0 = not in the air; the flecks are placed in Dune_Draw
+  memset(puffs, 0, PUFFS_N * sizeof(Puff));  // life 0 = not breathing
   return true;
 }
 
@@ -113,6 +123,18 @@ static void spawnGrains(float x, float y, int n, float up)
       g = { x + (frand01() - 0.5f) * 8, y, (frand01() - 0.5f) * 2.2f, -(0.5f + frand01() * up), (uint8_t)(16 + esp_random() % 18) };
       break;
     }
+  }
+}
+
+static void spawnPuff(float x, float y, int dir)  // dir = which way the machine crawls; the smoke drifts the other way
+{
+  if (!puffs) return;
+  for (int i = 0; i < PUFFS_N; i++) {
+    Puff &p = puffs[i];
+    if (p.life) continue;
+    uint8_t tot = 34 + esp_random() % 22;
+    p = { x + (frand01() - 0.5f) * 2, y, -dir * (0.10f + frand01() * 0.18f), -(0.14f + frand01() * 0.22f), tot, tot };
+    return;
   }
 }
 
@@ -168,7 +190,7 @@ static void wormTick()
       if (++worm_t >= 14) {
         worm = WormPhase::Rise;
         worm_t = 0;
-        if (Radio_Ready() && !Radio_On()) Radio_Beep(60, 900);  // the long low roar
+        if (Radio_Ready() && !Radio_On()) Radio_Beep(60, 900, 1, 120, "worm");  // the long low roar
       }
       return;
     }
@@ -249,6 +271,106 @@ static void travelTick()
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The frigate: now and then a guild ship crosses the sky. It glides in from the nearer edge, hangs a while as if
+// taking a bearing, then flashes and is gone — the hull smears, a streak stretches across the sky and thins to
+// specks, and only the sand below keeps its shape.
+// ---------------------------------------------------------------------------------------------------------------------
+
+enum class ShipPhase : uint8_t { Idle, Enter, Hover, Warp, Fade };
+static ShipPhase ship = ShipPhase::Idle;
+static int ship_t = 0, ship_hover = 0;
+static float ship_x = -20, ship_y = 10, ship_hx = 160, ship_hy = 10;  // now, and the spot it hangs on
+static int8_t ship_dir = 1;  // which way it faces
+static uint32_t ship_next = 900;  // the first pass ~45 s in, then 2..4 min between visits (frame = 50 ms)
+
+static void shipSpawn()
+{
+  ship_hx = 50 + (int)(esp_random() % (W - 100));
+  ship_hy = 5 + (int)(esp_random() % 10);
+  ship_dir = ship_hx < W / 2 ? 1 : -1;  // it drops in from the nearer edge
+  ship_x = ship_dir > 0 ? -12.0f : W + 12.0f;
+  ship_y = ship_hy - 3;  // comes in a little high and levels off
+  ship_hover = 160 + (int)(esp_random() % 160);  // 8..16 s of hanging
+  ship = ShipPhase::Enter;
+  ship_t = 0;
+  ship_next = frame_no + 2400 + (int)(esp_random() % 2400);
+}
+
+static void shipTick()
+{
+  switch (ship) {
+    case ShipPhase::Idle:
+      if ((int32_t)(frame_no - ship_next) >= 0) shipSpawn();
+      return;
+    case ShipPhase::Enter: {
+      ship_x += ship_dir * 1.5f;
+      if (ship_y < ship_hy) ship_y += 0.25f; else ship_y -= 0.25f;
+      if (ship_dir > 0 ? ship_x >= ship_hx : ship_x <= ship_hx) {
+        ship = ShipPhase::Hover;
+        ship_t = 0;
+      }
+      return;
+    }
+    case ShipPhase::Hover:
+      if (++ship_t >= ship_hover) {
+        ship = ShipPhase::Warp;
+        ship_t = 0;
+      }
+      return;
+    case ShipPhase::Warp:
+      if (++ship_t >= 4) {
+        ship = ShipPhase::Fade;
+        ship_t = 0;
+      }
+      return;
+    case ShipPhase::Fade:
+      if (++ship_t >= 10) ship = ShipPhase::Idle;
+      return;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The harvester: it crawls in from one horizon and out the other, chewing the sand all the way. It keeps to the
+// near crest, so the live sand carries it — waves lift it, the worm's mound rides it up, the quake shakes it.
+// Ripples roll back from its treads, grains fly off its flanks, and the stack breathes plumes of spice smoke.
+// ---------------------------------------------------------------------------------------------------------------------
+
+static bool harv_on = false;
+static int8_t harv_dir = 1;
+static float harv_x = -20;
+static uint32_t harv_next = 600;  // the first crossing ~30 s in, then 45..90 s between them
+
+static void harvSpawn()
+{
+  harv_on = true;
+  harv_dir = esp_random() & 1 ? 1 : -1;
+  harv_x = harv_dir > 0 ? -16.0f : W + 16.0f;
+  harv_next = frame_no + 900 + (int)(esp_random() % 1800);
+}
+
+static void harvTick()
+{
+  if (!harv_on) {
+    if (worm == WormPhase::Idle && (int32_t)(frame_no - harv_next) >= 0) harvSpawn();
+    return;
+  }
+  harv_x += harv_dir * 0.55f;
+  int x = (int)harv_x;
+  if (x < -20 || x > W + 20) {  // off past the far horizon
+    harv_on = false;
+    return;
+  }
+  if (frame_no % 4 == 0)  // ripples roll back from the treads, through the wave field
+    for (int j = -5; j <= 5; j++) vel[LAYERS - 1][constrain(x - harv_dir * 6 + j, 0, W - 1)] += 0.05f * expf(-j * j / 14.0f);
+  if (frame_no % 6 == 0)  // sand thrown off the flanks
+    spawnGrains(x - harv_dir * 7, surfaceY(LAYERS - 1, constrain(x - harv_dir * 7, 0, W - 1)) - 1, 1, 0.8f);
+  if (frame_no % 3 == 0) {  // a puff off the stack
+    int top = surfaceY(LAYERS - 1, constrain(x, 0, W - 1)) - 7;
+    spawnPuff(x - harv_dir * 7, top - 1, harv_dir);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Input: a ripple through the ridges near the finger, a few grains, a flash of spice
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -300,6 +422,18 @@ static void grainsTick()
       if (s >= (int)g.y && s < land) land = s;
     }
     if (g.y >= land || g.x < -2 || g.x > W + 1 || --g.life == 0) g.life = 0;
+  }
+}
+
+static void puffsTick()
+{
+  for (int i = 0; i < PUFFS_N; i++) {
+    Puff &p = puffs[i];
+    if (!p.life) continue;
+    p.x += p.vx + sinf(p.life * 0.35f) * 0.08f;  // a small wobble as it climbs
+    p.y += p.vy;
+    p.vy *= 0.995f;  // the rise dies out as the puff cools
+    p.life--;
   }
 }
 
@@ -383,6 +517,56 @@ static void sky(Light l)
   }
 }
 
+// The frigate itself: a long capsule with a fin, lit portholes and a drive at the stern. The hull follows the hour
+// — dark against the pale day sky, moonlit at night — while the portholes stay lit whatever the light does.
+static const char *const FRIGATE[] = {
+  "........f......",
+  ".....hhhhhh....",
+  "...hhhhhhhhhh..",
+  "eehhphhphhhhhh.",
+  "...hhhhhhhhhh..",
+  ".....hhhhhh....",
+};
+static const char FRIGATE_KEY[] = "fhpe";
+static const uint8_t SHIP_VALS[3][4] = {
+  { N2, N3, C3, N1 },  // day
+  { N2, N4, C3, N1 },  // dusk
+  { N2, N4, C3, N1 },  // night
+};
+
+static void shipDraw(Light l)
+{
+  if (ship == ShipPhase::Idle) return;
+  int cx = (int)ship_x;
+  int cy = (int)(ship_y + (ship == ShipPhase::Hover ? sinf(frame_no * 0.09f) * 1.2f : 0));  // it hangs with a small sway
+  bool flip = ship_dir < 0;
+  if (ship == ShipPhase::Fade) {  // the streak it leaves: bright, then thinning to specks, then nothing
+    int t = ship_t, len = 6 + t * 4;
+    for (int i = 0; i <= len; i++) {
+      if (t > 5 && (i & 1)) continue;
+      uint8_t c = i < 2 ? F5 : i < 7 ? F4 : C2;
+      set(cx - i, cy, c), set(cx + i, cy, c);
+    }
+    if (t < 3) disc(cx, cy, 2 - t, F5);  // the last of the flash collapsing
+    return;
+  }
+  if (ship == ShipPhase::Warp) {  // the hull smears, the flash builds over it and takes it
+    int t = ship_t, sm = 1 + t * 2;
+    const uint8_t *vals = SHIP_VALS[(int)l];
+    sprite(FRIGATE, 6, cx - 7 - sm, cy - 3, FRIGATE_KEY, vals, flip);
+    sprite(FRIGATE, 6, cx - 7 + sm, cy - 3, FRIGATE_KEY, vals, flip);
+    if (t >= 2) disc(cx, cy, 3 + t, M1);
+    if (t >= 1) disc(cx, cy, 2 + t, C2);
+    disc(cx, cy, 1 + t, F5);
+    return;
+  }
+  sprite(FRIGATE, 6, cx - 7, cy - 3, FRIGATE_KEY, SHIP_VALS[(int)l], flip);
+  uint8_t glow = ship == ShipPhase::Hover ? ((frame_no & 7) ? C1 : C2) : ((frame_no & 3) ? C2 : C3);
+  set(cx - ship_dir * 8, cy, glow);  // the drive, just off the nozzle
+  if (frame_no & 1) set(cx - ship_dir * 9, cy, C1);
+  if ((frame_no / 12) % 4 == 0) set(cx + (flip ? -1 : 1), cy - 3, R3);  // a running light on the fin tip
+}
+
 // Sand colors by the hour of day: [day, dusk, night][ridge] = fill, crest, seam, speck.
 static const uint8_t RIDGE[3][3][4] = {
   { { F3, F5, F4, F4 }, { S3, N6, S2, S2 }, { S2, S3, S1, D2 } },                  // day: lit sand, pale haze
@@ -453,6 +637,47 @@ static void grainsDraw()
   }
 }
 
+// The harvester itself: a slab of a machine on treads, the cab at the front and the stack at the back. Rusty iron
+// on the bright day sand, a moonlit block at night; the cab window stays lit whatever the light does.
+static const char *const HARV[] = {
+  ".s..............",
+  ".s..............",
+  ".s...........hh.",
+  "hhhhhhhhhhhhhwh.",
+  "hhhhhhhhhhhhhwhh",
+  "hhhhhhhhhhhhhhhh",
+  ".hhhhhhhhhhhhh..",
+  ".dgdgdgdgdgdgd..",
+};
+static const char HARV_KEY[] = "shwdg";
+static const uint8_t HARV_VALS[3][5] = {
+  { D2, D3, C3, N1, D2 },  // day
+  { N1, D2, C3, N1, N3 },  // dusk
+  { N1, N4, C3, N1, N2 },  // night
+};
+
+static void harvDraw(Light l, int tremble)
+{
+  if (!harv_on) return;
+  int x = (int)harv_x;
+  int a = surfaceY(LAYERS - 1, constrain(x - 6, 0, W - 1)), b = surfaceY(LAYERS - 1, constrain(x + 6, 0, W - 1));
+  int top = (a + b) / 2 - 7 + tremble;  // read both ends of the tread so it pitches with the slope of the crest
+  sprite(HARV, 8, x - 8, top, HARV_KEY, HARV_VALS[(int)l], harv_dir < 0);
+}
+
+// The plume: young puffs bright spice, old ones dark and thin. Drawn after the machine, so the smoke drifts over it.
+static void puffsDraw()
+{
+  for (int i = 0; i < PUFFS_N; i++) {
+    const Puff &p = puffs[i];
+    if (!p.life) continue;
+    float a = (float)p.life / p.tot;
+    uint8_t c = a > 0.6f ? O1 : a > 0.35f ? F2 : a > 0.15f ? D2 : D1;
+    set((int)p.x, (int)p.y, c);
+    if (a > 0.75f) set((int)p.x + 1, (int)p.y, c);  // the fresh ones are fat
+  }
+}
+
 // Rings, then the head with its maw: a dark opening, a lit throat, a ring of teeth.
 static void wormDraw()
 {
@@ -497,8 +722,11 @@ void Dune_Draw(const char *corner_text)
   frame_no++;
   sandTick();
   grainsTick();
+  puffsTick();
   wormTick();
   travelTick();
+  shipTick();
+  harvTick();
   if (Motion_Shake() > 0.55f) {  // a shake rustles the whole desert
     stir_flash = 1;
     for (int layer = 0; layer < LAYERS; layer++)
@@ -509,14 +737,17 @@ void Dune_Draw(const char *corner_text)
   }
 
   Light l = lightNow();
-  sky(l);
   int tremble = worm != WormPhase::Idle ? (int)(sinf(frame_no * 0.8f) * 1.5f) : 0;  // the ground shakes while it moves
+  sky(l);
+  shipDraw(l);
   ridge(0, tremble / 2, l);
   ridge(1, tremble, l);
   ridge(2, tremble, l);
   wind(l);
   spice(l);
   grainsDraw();
+  harvDraw(l, tremble);
+  puffsDraw();
   wormDraw();
   present();
   if (corner_text && *corner_text) {

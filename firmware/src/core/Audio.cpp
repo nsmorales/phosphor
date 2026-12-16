@@ -123,9 +123,48 @@ int Audio_Volume()
   return volume;
 }
 
-void Audio_Beep(int freq, int ms)
+// The sound log: the most recent tone asked for (Radio_Beep and Audio_Beep both come through here),
+// and how many there have been. The goal: a beep nobody expected can be traced via /status or serial.
+static char last_tag[12] = "none";
+static int last_hz = 0, last_ms = 0, last_count = 0;
+static uint32_t last_at = 0, sound_n = 0;
+
+void Audio_NoteSound(const char *tag, int hz, int ms, int count)
+{
+  strncpy(last_tag, tag && tag[0] ? tag : "beep", sizeof(last_tag) - 1);
+  last_tag[sizeof(last_tag) - 1] = 0;
+  last_hz = hz;
+  last_ms = ms;
+  last_count = count;
+  last_at = millis();
+  sound_n++;
+  if (ms >= 30) {  // game ticks and other tiny tones stay off the wire; everything else is logged
+    Serial.printf("[sound] %s %dHz x%d %dms\n", last_tag, hz, count, ms);
+  }
+}
+
+String Audio_LastSound()
+{
+  if (!last_hz) return String("none");
+  uint32_t age_s = (millis() - last_at) / 1000;
+  char ago[10];
+  if (age_s < 120) snprintf(ago, sizeof(ago), "%lus", (unsigned long)age_s);
+  else if (age_s < 7200) snprintf(ago, sizeof(ago), "%lum", (unsigned long)(age_s / 60));
+  else snprintf(ago, sizeof(ago), "%luh", (unsigned long)(age_s / 3600));
+  char out[56];
+  snprintf(out, sizeof(out), "%s %dHz%s%dms %s ago", last_tag, last_hz, last_count > 1 ? " x" : "", last_ms, ago);
+  return String(out);
+}
+
+uint32_t Audio_SoundCount()
+{
+  return sound_n;
+}
+
+void Audio_Beep(int freq, int ms, const char *tag)
 {
   static int16_t chunk[CHUNK_SAMPLES];
+  if (ready) Audio_NoteSound(tag, freq, constrain(ms, 20, 5000));  // noted only when it will actually sound
   long total = (long)AUDIO_RATE * constrain(ms, 20, 5000) / 1000;
   for (long i = 0; i < total; i += CHUNK_SAMPLES) {
     int n = min((long)CHUNK_SAMPLES, total - i);

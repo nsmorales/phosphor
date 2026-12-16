@@ -110,6 +110,7 @@ void Apps_TapMenu(Mode menu, int x, int y)
 static const App *cur = nullptr;
 static Mode from_menu = Mode::Tools;
 static bool radio_paused = false;
+static bool player_was_on = false;  // the SD player was playing before an app took the speaker
 
 bool Apps_Active() { return cur != nullptr; }
 bool Apps_FullScreen() { return cur && cur->full_screen; }
@@ -143,9 +144,11 @@ bool Apps_Open(const char *key)
   from_menu = menu;
   cur = a;
   radio_paused = false;
-  if (a->needs_speaker && Radio_On()) {
-    radio_paused = true;
-    Radio_Stop();
+  player_was_on = false;
+  if (a->needs_speaker && Radio_AudioOn()) {
+    player_was_on = !Radio_On() && Player_State() != PlayerState::Off;
+    radio_paused = Radio_On();
+    Radio_Stop();  // stops the radio stream or the player
   }
   if (a->enter) a->enter();
   state.mode = Mode::App;
@@ -163,6 +166,11 @@ static void finish()
   if (radio_paused) {
     radio_paused = false;
     Radio_Play(Radio_Station());
+  } else if (player_was_on) {
+    player_was_on = false;
+    int pl = Player_Playlist();
+    if (pl < 0 && Player_PlaylistCount() > 0) pl = 0;
+    if (pl >= 0) Player_Select(pl);  // the playlist comes back from the top (a shuffle again)
   }
 }
 
